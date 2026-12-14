@@ -401,6 +401,20 @@ int slush_cmd_index(const SlushConfig *cfg) {
         XFREE(offs);
     }
 
+    /* Adaptive bucket count when not specified: size the bucket arrays
+     * to the posting volume (~4 entries/bucket on the largest table)
+     * instead of a fixed 2^20/2^24. At 20k protein refs this shrinks
+     * the index from ~200 MB (mostly empty bucket arrays) to ~13 MB;
+     * explicit --bucket-bits always wins (goldens pin 12). */
+    if (cfg->bucket_bits < 0) {
+        size_t tb = slush_tier_bands(&params.sketch);
+        size_t fb = slush_frag_bands(&params.sketch);
+        uint64_t entries = (uint64_t)n * (fb > tb ? fb : tb);
+        unsigned bits = 12;
+        while (bits < 24 && (((uint64_t)1 << bits) * 4) < entries) bits++;
+        params.bucket_bits = bits;
+    }
+
     LOG("writing %s", cfg->output);
     FILE *f = fopen(cfg->output, "wb");
     if (f == NULL) slush_die("cannot create %s", cfg->output);

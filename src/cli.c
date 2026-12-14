@@ -44,7 +44,8 @@ static void usage_index(FILE *out) {
         "  --bins N              number of hash bins (default: profile-dependent)\n"
         "  --alphabet ALPH       protein or nucleotide\n"
         "  --canonical           use canonical k-mers (nucleotide only)\n"
-        "  --bucket-bits N       hash bucket size as 2^N (default: 24)\n"
+        "  --bucket-bits N       hash bucket size as 2^N (default: adaptive\n"
+        "                        by ref count, clamped 12..24)\n"
         "  --bundle-sequences    bundle .seqs into the index\n"
         "  -h, --help            show this help\n",
         out);
