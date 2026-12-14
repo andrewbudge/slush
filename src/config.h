@@ -10,7 +10,8 @@ typedef enum {
     SLUSH_CMD_INDEX,
     SLUSH_CMD_INFO,
     SLUSH_CMD_COMPARE,
-    SLUSH_CMD_SEARCH
+    SLUSH_CMD_SEARCH,
+    SLUSH_CMD_CREATEDB
 } SlushCommand;
 
 typedef enum {
@@ -46,6 +47,7 @@ typedef struct {
     double frag_occ_gate;
     int perf_stats;
     int threads;         /* 0 = unset: SLUSH_THREADS env, else min(cpus, 8) */
+    int window;          /* createdb: minimizer window W (-1 = profile default) */
 } SlushConfig;
 
 void slush_config_defaults(SlushConfig *cfg);

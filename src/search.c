@@ -3,6 +3,7 @@
 #include "search.h"
 
 #include "align.h"
+#include "db.h"
 #include "index.h"
 #include "sketch.h"
 #include "util.h"
@@ -800,6 +801,7 @@ static void *worker_main(void *arg) {
 
 int slush_cmd_search(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->index == NULL) slush_die("search requires QUERIES and INDEX");
+    if (slush_db_is_db_path(cfg->index)) return slush_cmd_search_db(cfg);
     if (cfg->frag_occ_gate < 0.0 || cfg->frag_occ_gate > 1.0)
         slush_die("--frag-occ-gate must be between 0 and 1");
 

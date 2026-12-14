@@ -25,4 +25,5 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->frag_occ_gate = 0.3;
     cfg->perf_stats = 0;
     cfg->threads = 0;
+    cfg->window = -1;
 }

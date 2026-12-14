@@ -22,9 +22,10 @@ static void usage(FILE *out) {
         "\n"
         "commands:\n"
         "  index   INPUT.fasta  OUTPUT.slsh   build a sketch index\n"
+        "  createdb INPUT.fasta  OUTPUT.slshdb  build positional-seed database\n"
         "  info    INDEX.slsh                 print index metadata and parameters\n"
         "  compare QUERIES.faa  INDEX.slsh [OUT.tsv]  sketch-only search\n"
-        "  search  QUERIES.faa  INDEX.slsh [OUT.tsv]  sketch + alignment\n"
+        "  search  QUERIES.faa  INDEX.slsh|DB.slshdb [OUT.tsv]  alignment search\n"
         "\n"
         "Run 'slush <command> --help' for command-specific options.\n",
         out);
@@ -47,6 +48,22 @@ static void usage_index(FILE *out) {
         "  --bucket-bits N       hash bucket size as 2^N (default: adaptive\n"
         "                        by ref count, clamped 12..24)\n"
         "  --bundle-sequences    bundle .seqs into the index\n"
+        "  -h, --help            show this help\n",
+        out);
+}
+
+static void usage_createdb(FILE *out) {
+    fputs(
+        "usage: slush createdb INPUT.fasta OUTPUT.slshdb [options]\n"
+        "\n"
+        "  --header-format FMT   FASTA header parsing: pipe (id|accession) or token\n"
+        "                        (default: token)\n"
+        "  --min-len N           minimum sequence length (default: 50)\n"
+        "  --profile P           preset: protein (default) or nucleotide\n"
+        "  --kmer N              seed k-mer length (default: profile-dependent)\n"
+        "  --window N            minimizer window in k-mers (default: profile-dependent)\n"
+        "  --alphabet ALPH       protein or nucleotide\n"
+        "  --canonical           use canonical k-mers (nucleotide only)\n"
         "  -h, --help            show this help\n",
         out);
 }
@@ -95,6 +112,7 @@ static void usage_search(FILE *out) {
 
 static SlushCommand command_from(const char *s) {
     if (strcmp(s, "index") == 0) return SLUSH_CMD_INDEX;
+    if (strcmp(s, "createdb") == 0) return SLUSH_CMD_CREATEDB;
     if (strcmp(s, "info") == 0) return SLUSH_CMD_INFO;
     if (strcmp(s, "compare") == 0) return SLUSH_CMD_COMPARE;
     if (strcmp(s, "search") == 0) return SLUSH_CMD_SEARCH;
@@ -159,6 +177,18 @@ static const ko_longopt_t search_opts[] = {
     {NULL, 0, 0},
 };
 
+static const ko_longopt_t createdb_opts[] = {
+    {"header-format", ko_required_argument, 'H'},
+    {"min-len", ko_required_argument, 'm'},
+    {"profile", ko_required_argument, 'P'},
+    {"kmer", ko_required_argument, 'k'},
+    {"window", ko_required_argument, 'w'},
+    {"alphabet", ko_required_argument, 'a'},
+    {"canonical", ko_no_argument, 'C'},
+    {"help", ko_no_argument, 'h'},
+    {NULL, 0, 0},
+};
+
 static const ko_longopt_t info_opts[] = {
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
@@ -186,6 +216,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
     if (argc >= 3 && (strcmp(argv[2], "-h") == 0 || strcmp(argv[2], "--help") == 0)) {
         switch (cfg->cmd) {
             case SLUSH_CMD_INDEX:   usage_index(stdout); return 1;
+            case SLUSH_CMD_CREATEDB: usage_createdb(stdout); return 1;
             case SLUSH_CMD_INFO:    usage_info(stdout);  return 1;
             case SLUSH_CMD_COMPARE: usage_compare(stdout); return 1;
             case SLUSH_CMD_SEARCH:  usage_search(stdout);  return 1;
@@ -200,6 +231,11 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
         case SLUSH_CMD_INDEX:
             long_opts = index_opts;
             short_opts = "H:m:L:S:P:k:b:a:CB:Zh";
+            n_positionals = 2; /* INPUT OUTPUT */
+            break;
+        case SLUSH_CMD_CREATEDB:
+            long_opts = createdb_opts;
+            short_opts = "H:m:P:k:w:a:Ch";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_SEARCH:
@@ -258,6 +294,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
                 cfg->threads = (int)parse_uint("threads", s.arg);
                 if (cfg->threads < 1) slush_die("--threads must be >= 1");
                 break;
+            case 'w': cfg->window = (int)parse_uint("window", s.arg); break;
             case 'h': usage(stdout); return 1;
             case '?':
                 usage(stderr);
@@ -277,6 +314,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
         s.ind++;
         switch (cfg->cmd) {
             case SLUSH_CMD_INDEX:
+            case SLUSH_CMD_CREATEDB:
                 if (pos == 0) { cfg->input = arg; }
                 else if (pos == 1) { cfg->output = arg; }
                 pos++;
@@ -303,6 +341,12 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
             if (cfg->input == NULL || cfg->output == NULL) {
                 usage(stderr);
                 slush_die("index requires INPUT.fasta and OUTPUT.slsh");
+            }
+            break;
+        case SLUSH_CMD_CREATEDB:
+            if (cfg->input == NULL || cfg->output == NULL) {
+                usage(stderr);
+                slush_die("createdb requires INPUT.fasta and OUTPUT.slshdb");
             }
             break;
         case SLUSH_CMD_COMPARE:

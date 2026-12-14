@@ -14,7 +14,7 @@ LDLIBS      += $(ZSTD_LIBS)
 KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c
 KSW2_OBJS = $(KSW2_SRCS:.c=.o)
 
-CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c
+CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c src/db.c
 DEPS_SRCS = deps/xxhash.c deps/cJSON.c
 CORE_OBJS = $(CORE_SRCS:.c=.o)
 DEPS_OBJS = $(DEPS_SRCS:.c=.o)
