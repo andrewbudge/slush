@@ -361,7 +361,11 @@ static int anchor_diagonal(const uint8_t *q, size_t qlen, const uint8_t *t, size
         if (ok) { wins[nw].key = key; wins[nw].pos = p; nw++; }
     }
     qsort(wins, nw, sizeof(Win), cmp_win);
-    Vote *votes = xmalloc((qlen - k + 1) * sizeof(Vote));
+    /* Distinct diagonals can exceed the number of query windows: one
+     * query window matching up to 32 target windows (repetitive k-mers)
+     * yields up to 32 distinct diagonals. Grow dynamically. */
+    size_t cap = qlen - k + 1;
+    Vote *votes = xmalloc(cap * sizeof(Vote));
     size_t nv = 0;
     for (size_t qp = 0; qp + k <= qlen; qp++) {
         int ok;
@@ -377,7 +381,13 @@ static int anchor_diagonal(const uint8_t *q, size_t qlen, const uint8_t *t, size
             long d = (long)qp - (long)wins[i].pos;
             size_t j;
             for (j = 0; j < nv && votes[j].d != d; j++) {}
-            if (j == nv) { votes[nv].d = d; votes[nv].votes = 1; nv++; }
+            if (j == nv) {
+                if (nv == cap) {
+                    cap *= 2;
+                    votes = xrealloc(votes, cap * sizeof(Vote));
+                }
+                votes[nv].d = d; votes[nv].votes = 1; nv++;
+            }
             else votes[j].votes++;
         }
     }

@@ -2,6 +2,7 @@
 #include "test.h"
 #include "test_golden.h"
 
+#include "align.h"
 #include "sketch.h"
 #include "util.h"
 
@@ -126,16 +127,33 @@ static void test_score(void) {
     CHECK(slush_sketch_score(999, 128) == 0);
 }
 
+/* Regression: repetitive protein 5-mers give one query window up to 32
+ * target matches with distinct diagonals, overflowing the anchor vote
+ * table when it was sized by query-window count (heap overflow in
+ * anchor_diagonal, found by ASan at 20k-ref scale). */
+static void test_align_repetitive(void) {
+    uint8_t q[127], t[200];
+    memset(q, 'A', sizeof(q));
+    memset(t, 'A', sizeof(t));
+    SlushAlignment a;
+    CHECK(slush_align(q, sizeof(q), t, sizeof(t), SLUSH_ALPHA_PROTEIN,
+                      SLUSH_ALIGN_LOCAL, &a) == 1);
+    CHECK(a.matches == sizeof(q));
+    CHECK(slush_aln_pident(&a) == 100.0);
+}
+
 TEST sketch_normalize(void) { test_normalize(); PASS(); }
 TEST sketch_protein_vectors(void) { test_protein_vectors(); PASS(); }
 TEST sketch_nucleotide_vectors(void) { test_nucleotide_vectors(); PASS(); }
 TEST sketch_score_rounding(void) { test_score(); PASS(); }
+TEST align_repetitive(void) { test_align_repetitive(); PASS(); }
 
 SUITE(sketch) {
     RUN_TEST(sketch_normalize);
     RUN_TEST(sketch_protein_vectors);
     RUN_TEST(sketch_nucleotide_vectors);
     RUN_TEST(sketch_score_rounding);
+    RUN_TEST(align_repetitive);
 }
 
 GREATEST_MAIN_DEFS();
