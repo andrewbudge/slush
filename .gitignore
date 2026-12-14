@@ -4,4 +4,5 @@
 /tests/test_sketch
 /tests/test_index
 /dev/
+/bench/
 /plan-snapshot/
