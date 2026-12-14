@@ -28,6 +28,12 @@ void slush_status_done(uint64_t done, uint64_t hits);
 /* Monotonic nanosecond clock for bench/--perf-stats (not a wall clock). */
 uint64_t slush_now_ns(void);
 
+#include "config.h"
+
+/* Worker thread count: --threads CLI wins, then SLUSH_THREADS env,
+ * else min(cpus, 8). Explicit requests honoured up to a cap of 64. */
+int slush_resolve_threads(const SlushConfig *cfg);
+
 #define XFREE(p) do { free((void *)(p)); (p) = NULL; } while (0)
 
 #endif /* SLUSH_UTIL_H */

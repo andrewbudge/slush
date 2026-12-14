@@ -107,10 +107,19 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
     uint32_t *rids = NULL;
     size_t nrids = 0, cap = 0;
     dedup_begin(dedup);
+    /* Phase 1: resolve every bucket range and prefetch all postings
+     * starts up front — the previous one-entry-ahead prefetch never
+     * overlapped the ~100 ns random-access latency (cachegrind: 90% of
+     * D1 misses in prange/pkey over the mmap'd tables). nkeys <= 820
+     * (fragment bands at bins=4096). */
+    size_t los[820], his[820];
     for (size_t j = 0; j < nkeys; j++) {
-        size_t lo, hi;
-        slush_prange(table, keys[j], &lo, &hi);
-        if (hi > lo) __builtin_prefetch(table->data + lo * table->entry_size, 0, 1);
+        slush_prange(table, keys[j], &los[j], &his[j]);
+        if (his[j] > los[j])
+            __builtin_prefetch(table->data + los[j] * table->entry_size, 0, 1);
+    }
+    for (size_t j = 0; j < nkeys; j++) {
+        size_t lo = los[j], hi = his[j];
         for (size_t i = lo; i < hi; i++) {
             if (table->entry_size == 8 && slush_pkey_at(table, i) != keys[j]) continue;
             if (table->entry_size == 12 && slush_ekey_at(table, i) != keys[j]) continue;
@@ -175,7 +184,7 @@ static void cold_meta(const SlushIndex *idx, uint32_t rid, char **id, char **acc
             if ((c & 0x80) == 0) break;
             shift += 7;
         }
-        if (len > (uint64_t)(lim - p)) return;
+        if (len > (uint64_t)(lim - p)) { XFREE(*id); *id = NULL; return; }
         if (field == 0) {
             *id = xmalloc((size_t)len + 1);
             memcpy(*id, p, (size_t)len);
@@ -220,7 +229,6 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
                       const SlushConfig *cfg, Dedup *dedup, FILE *out,
                       const char *qid, uint64_t *cand_sum, uint64_t *hit_sum) {
     const SlushSketchParams *sp = &idx->params.sketch;
-    size_t skbytes = slush_sketch_bytes(sp);
     int bins = sp->bins;
     uint32_t min_len_floor = 6u > (uint32_t)sp->k ? 6u : (uint32_t)sp->k;
     uint32_t min_len = cfg->min_len > min_len_floor ? cfg->min_len : min_len_floor;
@@ -249,18 +257,21 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
         }
     }
 
-    uint8_t *sk = xmalloc(skbytes);
-    uint64_t *occ = xmalloc(slush_occ_words(sp) * sizeof(uint64_t));
+    /* Per-query scratch on the stack (bins <= 4096 by construction):
+     * sketch <= 2048 B, occupancy <= 64 words, tier bands <= 512,
+     * fragment bands <= 820. Avoids ~4 heap allocations per query. */
+    uint8_t sk[2048];
+    uint64_t occ[64];
+    uint32_t bkeys[512];
+    uint32_t fkeys[820];
     slush_sketch(norm, qlen, sp, sk, occ);
 
-    uint32_t *bkeys = xmalloc(slush_tier_bands(sp) * sizeof(uint32_t));
     size_t nb = slush_band_keys(sk, sp, bkeys);
     Scored *scored = NULL;
     uint32_t distinct = 0;
     size_t n = collect_scored(idx, &idx->bands, sk, bkeys, nb, dedup, &scored, &distinct);
     qsort(scored, n, sizeof(Scored), cmp_scored);
     *cand_sum += distinct;
-    XFREE(bkeys);
 
     size_t topk = cfg->topk > 0 ? (size_t)cfg->topk : 1;
     size_t nnear = 0;
@@ -281,20 +292,16 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
             *hit_sum += 1;
         }
         XFREE(scored);
-        XFREE(occ);
-        XFREE(sk);
         return;
     }
     XFREE(scored);
 
     /* Fragment tier: 5-bin bands + query-occupied-bin containment gate. */
-    uint32_t *fkeys = xmalloc(slush_frag_bands(sp) * sizeof(uint32_t));
     size_t nf = slush_frag_keys(sk, sp, fkeys);
     scored = NULL;
     uint32_t fdistinct = 0;
     size_t nfscored = collect_scored(idx, &idx->frag, sk, fkeys, nf, dedup, &scored, &fdistinct);
     *cand_sum += fdistinct;
-    XFREE(fkeys);
 
     int qocc = occ_count(occ, bins);
     Potential *pot = xmalloc((nfscored ? nfscored : 1) * sizeof(Potential));
@@ -334,8 +341,6 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
     if (npot == 0) emit(out, "U", qid, NULL, NULL, 0, 0, qlen, 0);
     XFREE(pot);
     XFREE(scored);
-    XFREE(occ);
-    XFREE(sk);
 }
 
 /* ---------------- alignment verification (M4) ---------------- */
@@ -537,7 +542,6 @@ static void run_query_align(const SlushIndex *idx, const uint8_t *norm, size_t q
                             const SlushConfig *cfg, RefSource *refs, Dedup *dedup,
                             FILE *out, const char *qid, uint64_t *cand_sum, uint64_t *hit_sum) {
     const SlushSketchParams *sp = &idx->params.sketch;
-    size_t skbytes = slush_sketch_bytes(sp);
     int bins = sp->bins;
     uint32_t floorlen = 6u > (uint32_t)sp->k ? 6u : (uint32_t)sp->k;
     uint32_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
@@ -580,27 +584,26 @@ static void run_query_align(const SlushIndex *idx, const uint8_t *norm, size_t q
         return;
     }
 
-    /* Tier 1: unfiltered candidates (alignment thresholds decide). */
-    uint8_t *sk = xmalloc(skbytes);
-    uint64_t *occ = xmalloc(slush_occ_words(sp) * sizeof(uint64_t));
+    /* Tier 1: unfiltered candidates (alignment thresholds decide).
+     * Stack scratch as in run_query (parameter maxima). */
+    uint8_t sk[2048];
+    uint64_t occ[64];
+    uint32_t bkeys[512];
+    uint32_t fkeys[820];
     slush_sketch(norm, qlen, sp, sk, occ);
-    uint32_t *bkeys = xmalloc(slush_tier_bands(sp) * sizeof(uint32_t));
     size_t nb = slush_band_keys(sk, sp, bkeys);
     Scored *tier = NULL;
     uint32_t distinct = 0;
     size_t ntier = collect_scored(idx, &idx->bands, sk, bkeys, nb, dedup, &tier, &distinct);
     qsort(tier, ntier, sizeof(Scored), cmp_scored);
     *cand_sum += distinct;
-    XFREE(bkeys);
 
     /* Fragment tier potentials. */
-    uint32_t *fkeys = xmalloc(slush_frag_bands(sp) * sizeof(uint32_t));
     size_t nf = slush_frag_keys(sk, sp, fkeys);
     Scored *frag = NULL;
     uint32_t fdistinct = 0;
     size_t nfrag = collect_scored(idx, &idx->frag, sk, fkeys, nf, dedup, &frag, &fdistinct);
     *cand_sum += fdistinct;
-    XFREE(fkeys);
     int qocc = occ_count(occ, bins);
     Potential *pot = xmalloc((nfrag ? nfrag : 1) * sizeof(Potential));
     size_t npot = 0;
@@ -680,6 +683,10 @@ static void run_query_align(const SlushIndex *idx, const uint8_t *norm, size_t q
         }
     }
     qsort(passing, n_pass, sizeof(AlignHit), cmp_alignhit);
+    for (size_t i = topk; i < n_pass; i++) { /* truncated hits own strings */
+        XFREE(passing[i].bid);
+        XFREE(passing[i].acc);
+    }
     if (n_pass > topk) n_pass = topk;
     for (size_t i = 0; i < n_pass; i++) {
         emit_align(out, passing[i].status, qid, passing[i].bid, passing[i].acc,
@@ -697,8 +704,6 @@ static void run_query_align(const SlushIndex *idx, const uint8_t *norm, size_t q
     XFREE(pot);
     XFREE(frag);
     XFREE(tier);
-    XFREE(occ);
-    XFREE(sk);
 }
 
 /* ---------------- parallel query batches ---------------- */
@@ -789,6 +794,7 @@ static void *worker_main(void *arg) {
     fflush(w->mem);
     dedup_free(&w->dedup);
     slush_align_thread_cleanup();
+    slush_sketch_thread_cleanup();
     return NULL;
 }
 
@@ -821,15 +827,7 @@ int slush_cmd_search(const SlushConfig *cfg) {
     fputs("status\tquery_id\thit_id\thit_accession\tbin_distance\tsketch_score\tquery_len\tref_len\t"
           "pident\taln_len\tqcov\ttcov\tqstart\tqend\tsstart\tsend\taln_score\n", out);
 
-    int nthreads = 1;
-    const char *envt = getenv("SLUSH_THREADS");
-    if (envt != NULL) nthreads = atoi(envt);
-    else {
-        long np = sysconf(_SC_NPROCESSORS_ONLN);
-        nthreads = np > 0 ? (int)np : 1;
-    }
-    if (nthreads < 1) nthreads = 1;
-    if (nthreads > 4) nthreads = 4; /* measured sweet spot: memory-latency bound */
+    int nthreads = slush_resolve_threads(cfg);
     size_t BATCH = 4096;
     const char *envb = getenv("SLUSH_BATCH");
     if (envb != NULL) {
@@ -918,6 +916,7 @@ static void *compare_worker_main(void *arg) {
     }
     fflush(w->mem);
     dedup_free(&w->dedup);
+    slush_sketch_thread_cleanup();
     return NULL;
 }
 
@@ -946,15 +945,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     }
     fputs("status\tquery_id\thit_id\thit_accession\tbin_distance\tsketch_score\tquery_len\tref_len\n", out);
 
-    int nthreads = 1;
-    const char *envt = getenv("SLUSH_THREADS");
-    if (envt != NULL) nthreads = atoi(envt);
-    else {
-        long np = sysconf(_SC_NPROCESSORS_ONLN);
-        nthreads = np > 0 ? (int)np : 1;
-    }
-    if (nthreads < 1) nthreads = 1;
-    if (nthreads > 4) nthreads = 4;
+    int nthreads = slush_resolve_threads(cfg);
     size_t BATCH = 4096;
     const char *envb = getenv("SLUSH_BATCH");
     if (envb != NULL) {

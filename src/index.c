@@ -17,14 +17,9 @@
 #define PLSH_HEADER_LEN 56u
 #define MAX_BUCKET_BITS 28u
 
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-
-static uint64_t rd64(const uint8_t *p) {
-    return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
-}
+/* rd32/rd64 accessors live in index.h (slush_rd32/slush_rd64). */
+#define rd32 slush_rd32
+#define rd64 slush_rd64
 
 static int load_fail(SlushIndex *idx, char *err, size_t errsz, const char *fmt, ...) {
     va_list ap;
@@ -382,10 +377,8 @@ void slush_index_close(SlushIndex *idx) {
     }
 }
 
-const uint8_t *slush_index_sketch(const SlushIndex *idx, uint32_t rid) {
-    if ((uint64_t)rid >= idx->n_hits) return NULL;
-    return idx->map + idx->hot_off + (size_t)rid * idx->stride;
-}
+/* slush_index_sketch / slush_prange / slush_pkey_at / slush_ekey_at /
+ * slush_ref_at are defined inline in index.h. */
 
 int slush_index_ref_len(const SlushIndex *idx, uint32_t rid, uint32_t *out) {
     const uint8_t *s = slush_index_sketch(idx, rid);
@@ -394,19 +387,4 @@ int slush_index_ref_len(const SlushIndex *idx, uint32_t rid, uint32_t *out) {
     return 0;
 }
 
-static uint32_t bucket_at(const SlushPostings *t, size_t slot) {
-    return rd32(t->buckets + slot * 4);
-}
 
-void slush_prange(const SlushPostings *t, uint64_t key, size_t *lo, size_t *hi) {
-    uint64_t prefix = t->key_bits == 64 ? key >> (64 - t->bucket_bits)
-                                        : (key & 0xFFFFFFFFu) >> (32 - t->bucket_bits);
-    *lo = bucket_at(t, (size_t)prefix);
-    *hi = bucket_at(t, (size_t)prefix + 1);
-}
-
-uint32_t slush_pkey_at(const SlushPostings *t, size_t i) { return rd32(t->data + i * 8); }
-uint64_t slush_ekey_at(const SlushPostings *t, size_t i) { return rd64(t->data + i * 12); }
-uint32_t slush_ref_at(const SlushPostings *t, size_t i) {
-    return rd32(t->data + i * t->entry_size + (t->entry_size == 12 ? 8 : 4));
-}

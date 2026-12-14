@@ -34,6 +34,9 @@ uint64_t slush_exact_key(const uint8_t *norm, size_t len, const SlushSketchParam
 void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
                   uint8_t *out, uint64_t *occ);
 
+/* Free the calling thread's retained sketch scratch buffers. */
+void slush_sketch_thread_cleanup(void);
+
 uint32_t slush_matching_bins(const uint8_t *a, const uint8_t *b, size_t bytes);
 uint32_t slush_sketch_score(uint32_t bin_distance, int bins);
 

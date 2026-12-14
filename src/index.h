@@ -67,13 +67,40 @@ void slush_bundle_close(SlushBundle *b);
 /* Returns a malloc'd normalized sequence. */
 int slush_bundle_fetch(const SlushBundle *b, uint32_t rid, uint8_t **out, size_t *out_len);
 
-const uint8_t *slush_index_sketch(const SlushIndex *idx, uint32_t rid);
+/* Hot accessors are inlined: postings reads sit in the candidate
+ * collection inner loop (gprofng: slush_pkey_at ~23% of nt compare). */
+static inline uint32_t slush_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t slush_rd64(const uint8_t *p) {
+    return (uint64_t)slush_rd32(p) | ((uint64_t)slush_rd32(p + 4) << 32);
+}
+
+static inline const uint8_t *slush_index_sketch(const SlushIndex *idx, uint32_t rid) {
+    if ((uint64_t)rid >= idx->n_hits) return NULL;
+    return idx->map + idx->hot_off + (size_t)rid * idx->stride;
+}
 int slush_index_ref_len(const SlushIndex *idx, uint32_t rid, uint32_t *out);
 
-uint32_t slush_pkey_at(const SlushPostings *t, size_t i);
-uint64_t slush_ekey_at(const SlushPostings *t, size_t i);
-uint32_t slush_ref_at(const SlushPostings *t, size_t i);
+static inline uint32_t slush_pkey_at(const SlushPostings *t, size_t i) {
+    return slush_rd32(t->data + i * 8);
+}
+static inline uint64_t slush_ekey_at(const SlushPostings *t, size_t i) {
+    return slush_rd64(t->data + i * 12);
+}
+static inline uint32_t slush_ref_at(const SlushPostings *t, size_t i) {
+    return slush_rd32(t->data + i * t->entry_size + (t->entry_size == 12 ? 8 : 4));
+}
+static inline uint32_t slush_bucket_at(const SlushPostings *t, size_t slot) {
+    return slush_rd32(t->buckets + slot * 4);
+}
 /* Posting indices sharing the key's bucket prefix. Filter by full key. */
-void slush_prange(const SlushPostings *t, uint64_t key, size_t *lo, size_t *hi);
+static inline void slush_prange(const SlushPostings *t, uint64_t key, size_t *lo, size_t *hi) {
+    uint64_t prefix = t->key_bits == 64 ? key >> (64 - t->bucket_bits)
+                                        : (key & 0xFFFFFFFFu) >> (32 - t->bucket_bits);
+    *lo = slush_bucket_at(t, (size_t)prefix);
+    *hi = slush_bucket_at(t, (size_t)prefix + 1);
+}
 
 #endif /* SLUSH_INDEX_H */

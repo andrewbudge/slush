@@ -45,6 +45,7 @@ typedef struct {
     double min_pident;
     double frag_occ_gate;
     int perf_stats;
+    int threads;         /* 0 = unset: SLUSH_THREADS env, else min(cpus, 8) */
 } SlushConfig;
 
 void slush_config_defaults(SlushConfig *cfg);

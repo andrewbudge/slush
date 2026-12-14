@@ -1,6 +1,7 @@
 #include "util.h"
 
 #include <stdarg.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -120,6 +121,25 @@ void slush_status_done(uint64_t done, uint64_t hits) {
     /* Overwrite the in-place line with final newline */
     fprintf(stderr, "\r[INFO] %s processed %llu queries, %llu hits (%.1fs)\n",
             start_time_str(), (unsigned long long)done, (unsigned long long)hits, elapsed_s);
+}
+
+int slush_resolve_threads(const SlushConfig *cfg) {
+    int n;
+    if (cfg != NULL && cfg->threads > 0) {
+        n = cfg->threads;
+    } else {
+        const char *envt = getenv("SLUSH_THREADS");
+        if (envt != NULL) {
+            n = atoi(envt);
+        } else {
+            long np = sysconf(_SC_NPROCESSORS_ONLN);
+            n = np > 0 ? (int)np : 1;
+            if (n > 8) n = 8;
+        }
+    }
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    return n;
 }
 
 uint64_t slush_now_ns(void) {

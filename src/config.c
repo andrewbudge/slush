@@ -24,4 +24,5 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->min_pident = 90.0;
     cfg->frag_occ_gate = 0.3;
     cfg->perf_stats = 0;
+    cfg->threads = 0;
 }

@@ -182,13 +182,29 @@ static uint64_t raw_exact_key(const uint8_t *norm, size_t len) {
     return XXH3_64bits(norm, len) ^ ((uint64_t)len * EXACT_LEN_MULTIPLIER);
 }
 
+/* Per-thread grow-only scratch: sketching runs on every query from many
+ * workers; heap traffic per call dominated profiles (heaptrack: ~9
+ * allocations/query). Buffers are retained across calls, never freed. */
+static uint64_t *tls_grow_words(uint64_t **p, size_t *cap, size_t n) {
+    if (n > *cap) {
+        *p = xrealloc(*p, n * sizeof(uint64_t));
+        *cap = n;
+    }
+    return *p;
+}
+
+static __thread uint8_t *tls_rc;
+static __thread size_t tls_rc_cap;
+
 uint64_t slush_exact_key(const uint8_t *norm, size_t len, const SlushSketchParams *p) {
     uint64_t key = raw_exact_key(norm, len);
     if (p->canonical) {
-        uint8_t *rc = xmalloc(len ? len : 1);
-        slush_revcomp(norm, len, rc);
-        uint64_t rkey = raw_exact_key(rc, len);
-        XFREE(rc);
+        if (len > tls_rc_cap) {
+            tls_rc = xrealloc(tls_rc, len ? len : 1);
+            tls_rc_cap = len;
+        }
+        slush_revcomp(norm, len, tls_rc);
+        uint64_t rkey = raw_exact_key(tls_rc, len);
         return key < rkey ? key : rkey;
     }
     return key;
@@ -201,13 +217,29 @@ static inline uint64_t ror64(uint64_t x, unsigned n) {
     return n == 0 ? x : (x >> n) | (x << (64 - n));
 }
 
+static __thread uint64_t *tls_mins, *tls_snap, *tls_occ;
+static __thread size_t tls_mins_cap, tls_snap_cap, tls_occ_cap;
+
+/* Free this thread's retained sketch buffers. Workers must call this
+ * before exiting, or valgrind reports the buffers as definite leaks. */
+void slush_sketch_thread_cleanup(void) {
+    free(tls_mins);
+    free(tls_snap);
+    free(tls_occ);
+    free(tls_rc);
+    tls_mins = tls_snap = tls_occ = NULL;
+    tls_rc = NULL;
+    tls_mins_cap = tls_snap_cap = tls_occ_cap = tls_rc_cap = 0;
+}
+
 void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
                   uint8_t *out, uint64_t *occ) {
     const size_t bins = (size_t)p->bins;
     const unsigned k = (unsigned)p->k;
     const unsigned shift = 64u - (unsigned)__builtin_ctz((unsigned)bins);
-    uint64_t *mins = xmalloc(bins * sizeof(uint64_t));
-    uint64_t *occupancy = xcalloc(slush_occ_words(p), sizeof(uint64_t));
+    uint64_t *mins = tls_grow_words(&tls_mins, &tls_mins_cap, bins);
+    uint64_t *occupancy = tls_grow_words(&tls_occ, &tls_occ_cap, slush_occ_words(p));
+    memset(occupancy, 0, slush_occ_words(p) * sizeof(uint64_t));
     for (size_t i = 0; i < bins; i++) mins[i] = UINT64_MAX;
 
     if (len >= k) {
@@ -233,7 +265,7 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     }
 
     /* Probe-copy empty bins from the pre-fill snapshot, exactly as Rust. */
-    uint64_t *snapshot = xmalloc(bins * sizeof(uint64_t));
+    uint64_t *snapshot = tls_grow_words(&tls_snap, &tls_snap_cap, bins);
     memcpy(snapshot, mins, bins * sizeof(uint64_t));
     for (size_t i = 0; i < bins; i++) {
         if (snapshot[i] != UINT64_MAX) continue;
@@ -245,13 +277,9 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
             }
         }
     }
-    XFREE(snapshot);
-
     memset(out, 0, slush_sketch_bytes(p));
     for (size_t i = 0; i < bins; i++) out[i / 2] |= (uint8_t)((mins[i] & 0xF) << (4 * (i % 2)));
     if (occ) memcpy(occ, occupancy, slush_occ_words(p) * sizeof(uint64_t));
-    XFREE(occupancy);
-    XFREE(mins);
 }
 
 static uint64_t rd64le(const uint8_t *p) {
