@@ -31,41 +31,12 @@ typedef struct {
     size_t hot_off, off_off, bands_off, band_buckets_off;
     size_t frag_off, frag_buckets_off, exact_off, exact_buckets_off, cold_off;
     SlushPostings bands, frag, exact;
+    uint32_t version;
 } SlushIndex;
 
 /* 0 on success; -1 with a human-readable reason in err. */
 int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz);
 void slush_index_close(SlushIndex *idx);
-
-/* Random access to normalized reference sequences via <index>.seqpt and a
- * plain FASTA. The FASTA mapping is owned by the caller. */
-typedef struct {
-    int fd;
-    const uint8_t *map;
-    size_t len;
-    uint64_t n;
-} SlushSidecar;
-
-int slush_sidecar_load(SlushSidecar *s, const char *index_path, uint64_t expected_n,
-                       char *err, size_t errsz);
-void slush_sidecar_close(SlushSidecar *s);
-int slush_sidecar_fetch(const SlushSidecar *s, const uint8_t *fasta, size_t fasta_len,
-                        uint32_t rid, const uint8_t **out, size_t *out_len);
-
-/* Random access to bundled normalized sequences (<index>.seqs). */
-typedef struct {
-    int fd;
-    const uint8_t *map;
-    size_t len;
-    uint64_t n;
-    size_t offsets_start;
-} SlushBundle;
-
-int slush_bundle_load(SlushBundle *b, const char *index_path, uint64_t expected_n,
-                      char *err, size_t errsz);
-void slush_bundle_close(SlushBundle *b);
-/* Returns a malloc'd normalized sequence. */
-int slush_bundle_fetch(const SlushBundle *b, uint32_t rid, uint8_t **out, size_t *out_len);
 
 /* Hot accessors are inlined: postings reads sit in the candidate
  * collection inner loop (gprofng: slush_pkey_at ~23% of nt compare). */

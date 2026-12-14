@@ -1,7 +1,6 @@
 #!/bin/sh
 # Golden search checks: TSV output must match the recorded golden files.
-# Covers `compare` (sketch-only), `search` (sketch + alignment) and
-# `search` against a bundled `.seqs` index.
+# Covers `compare` (.slsh sketch-only) and `search` (.slshdb positional).
 set -eu
 SLUSH=${SLUSH:-./slush}
 G=tests/fixtures/golden
@@ -19,7 +18,7 @@ run() {
     echo "search ok: $name"
 }
 
-# compare (sketch-only)
+# compare (sketch-only, .slsh v16)
 run compare-pipe-small "$G/compare-pipe-small.tsv" \
     "$SLUSH" compare --header-format pipe tests/fixtures/queries.faa tests/fixtures/small.slsh
 run compare-token-small "$G/compare-token-small.tsv" \
@@ -29,16 +28,12 @@ run compare-topk "$G/compare-topk.tsv" \
 run compare-nucleotide "$G/compare-nucleotide.tsv" \
     "$SLUSH" compare --header-format pipe tests/fixtures/nt-queries.faa tests/fixtures/nt.slsh
 
-# search (sketch + alignment)
+# search (positional .slshdb)
 run search-basic "$G/search-basic.tsv" \
-    "$SLUSH" search --header-format pipe --refs tests/fixtures/refs.faa tests/fixtures/queries.faa tests/fixtures/small.slsh
+    "$SLUSH" search --header-format pipe tests/fixtures/queries.faa "$G/smalldb.slshdb"
 run search-topk "$G/search-topk.tsv" \
-    "$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/refs.faa tests/fixtures/queries.faa tests/fixtures/small.slsh
+    "$SLUSH" search --header-format pipe --topk 3 tests/fixtures/queries.faa "$G/smalldb.slshdb"
 run align-fragments "$G/align-fragments.tsv" \
-    "$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/refs.faa tests/fixtures/align-queries.faa tests/fixtures/small.slsh
+    "$SLUSH" search --header-format pipe --topk 3 tests/fixtures/align-queries.faa "$G/smalldb.slshdb"
 run align-nucleotide "$G/align-nucleotide.tsv" \
-    "$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/nt.faa tests/fixtures/nt-align-queries.faa tests/fixtures/nt.slsh
-
-# search with references from the bundled .seqs index (no --refs)
-run bundle-align "$G/bundle-align.tsv" \
-    "$SLUSH" search --header-format pipe --topk 3 tests/fixtures/align-queries.faa "$G/bundle.slsh"
+    "$SLUSH" search --header-format pipe --topk 3 tests/fixtures/nt-align-queries.faa "$G/ntdb.slshdb"

@@ -29,7 +29,6 @@ typedef struct {
     const char *input;    /* index: input FASTA; compare/search: query file */
     const char *output;   /* index: output .slsh; compare/search: output TSV (NULL = stdout) */
     const char *index;    /* info/search/compare: the .slsh index */
-    const char *refs;     /* search: external reference FASTA (optional, prefers .seqs/.seqpt) */
     const char *profile;  /* index: amino-acid profile name */
     SlushHeaderFormat header_format;
     SlushAlphabet alphabet;
@@ -40,7 +39,6 @@ typedef struct {
     int bins;          /* -1 = use profile default */
     int bucket_bits;   /* -1 = use profile default */
     int canonical;
-    int bundle_sequences;
     unsigned sketch_score;
     int topk;
     double min_pident;

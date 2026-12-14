@@ -13,7 +13,7 @@ build_golden() {
     name=$1 golden=$2 input=$3; shift 3
     base=$(basename "$golden")
     "$SLUSH" index "$@" "$input" "$tmp/$base" >/dev/null 2>&1
-    for suffix in "" ".seqpt" ".meta.json"; do
+    for suffix in "" ".meta.json"; do
         if [ -e "$golden$suffix" ] || [ -e "$tmp/$base$suffix" ]; then
             if ! cmp "$golden$suffix" "$tmp/$base$suffix"; then
                 echo "index FAILED: $name ($base$suffix)" >&2
@@ -28,24 +28,14 @@ build_golden protein-b12     tests/fixtures/small.slsh tests/fixtures/refs.faa -
 build_golden token           "$G/token.slsh"          tests/fixtures/refs.faa --bucket-bits 12
 build_golden nucleotide      tests/fixtures/nt.slsh   tests/fixtures/nt.faa   --header-format pipe --profile nucleotide --bucket-bits 12
 
-# Bundled sequences: index, seqpt, seqs and meta must all match.
-base=bundle.slsh
-"$SLUSH" index --header-format pipe --bucket-bits 12 --bundle-sequences tests/fixtures/refs.faa "$tmp/$base" >/dev/null 2>&1
-for suffix in "" ".seqpt" ".seqs" ".meta.json"; do
-    if ! cmp "$G/$base$suffix" "$tmp/$base$suffix"; then
-        echo "index FAILED: bundle ($base$suffix)" >&2
+# Databases (.slshdb) must also build byte-identically.
+for spec in "smalldb:tests/fixtures/refs.faa:" "ntdb:tests/fixtures/nt.faa:--profile nucleotide"; do
+    name=${spec%%:*}; rest=${spec#*:}; input=${rest%%:*}; flags=${rest#*:}
+    # shellcheck disable=SC2086
+    "$SLUSH" createdb $flags "$input" "$tmp/$name.slshdb" >/dev/null 2>&1
+    if ! cmp "$G/$name.slshdb" "$tmp/$name.slshdb"; then
+        echo "index FAILED: $name (.slshdb)" >&2
         exit 1
     fi
-done
-echo "index ok: bundle"
-
-# info output against the recorded expected files.
-for f in tests/fixtures/small.slsh tests/fixtures/nt.slsh; do
-    expected="tests/fixtures/info-$(basename "$f" .slsh).expected"
-    "$SLUSH" info "$f" > "$tmp/info.txt" 2>/dev/null
-    if ! diff -u "$expected" "$tmp/info.txt"; then
-        echo "info FAILED: $f" >&2
-        exit 1
-    fi
-    echo "info ok: $(basename "$f")"
+    echo "index ok: $name"
 done

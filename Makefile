@@ -36,7 +36,8 @@ tests/test_sketch: tests/test_sketch.o $(TEST_GOLDEN) $(CORE_OBJS) $(DEPS_OBJS) 
 tests/test_index: tests/test_index.o $(TEST_GOLDEN) $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-%.o: %.c
+HEADERS := $(wildcard src/*.h) $(wildcard deps/*.h) tests/test.h tests/test_golden.h
+%.o: %.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 check: slush $(TEST_BINS)
@@ -57,7 +58,8 @@ check-mem: slush $(TEST_BINS)
 	./tools/memcheck.sh ./tests/test_sketch
 	./tools/memcheck.sh ./tests/test_index
 	./tools/memcheck.sh ./slush compare --header-format pipe tests/fixtures/queries.faa tests/fixtures/small.slsh /dev/null
-	./tools/memcheck.sh ./slush search --header-format pipe --refs tests/fixtures/refs.faa tests/fixtures/align-queries.faa tests/fixtures/small.slsh /dev/null
+	./slush createdb tests/fixtures/refs.faa /tmp/opencode/slush-memcheck.slshdb 2>/dev/null
+	./tools/memcheck.sh ./slush search --header-format pipe tests/fixtures/align-queries.faa /tmp/opencode/slush-memcheck.slshdb /dev/null
 	./tools/memcheck.sh ./slush index --header-format pipe --bucket-bits 12 tests/fixtures/refs.faa /tmp/opencode/slush-memcheck.slsh
 
 clean:

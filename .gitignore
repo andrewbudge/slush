@@ -4,5 +4,6 @@
 /tests/test_sketch
 /tests/test_index
 /dev/
+/tests/datasets/
 /bench/
 /plan-snapshot/

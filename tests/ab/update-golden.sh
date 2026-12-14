@@ -6,31 +6,29 @@ SLUSH=${SLUSH:-./slush}
 G=tests/fixtures/golden
 mkdir -p "$G"
 
-# --- committed fixture indexes ---
+# --- committed fixture indexes (v16 compare-only .slsh) ---
 "$SLUSH" index --header-format pipe --bucket-bits 12 tests/fixtures/refs.faa tests/fixtures/small.slsh 2>/dev/null
 "$SLUSH" index --header-format pipe --profile nucleotide --bucket-bits 12 tests/fixtures/nt.faa tests/fixtures/nt.slsh 2>/dev/null
 
-# --- golden indexes ---
+# --- golden indexes + databases ---
 "$SLUSH" index --bucket-bits 12 tests/fixtures/refs.faa "$G/token.slsh" 2>/dev/null
-"$SLUSH" index --header-format pipe --bucket-bits 12 --bundle-sequences tests/fixtures/refs.faa "$G/bundle.slsh" 2>/dev/null
+"$SLUSH" createdb tests/fixtures/refs.faa "$G/smalldb.slshdb" 2>/dev/null
+"$SLUSH" createdb --profile nucleotide tests/fixtures/nt.faa "$G/ntdb.slshdb" 2>/dev/null
 
 # --- info ---
 "$SLUSH" info tests/fixtures/small.slsh > tests/fixtures/info-small.expected 2>/dev/null
 "$SLUSH" info tests/fixtures/nt.slsh    > tests/fixtures/info-nt.expected 2>/dev/null
 
-# --- compare (sketch-only) ---
+# --- compare (sketch-only, .slsh) ---
 "$SLUSH" compare --header-format pipe tests/fixtures/queries.faa tests/fixtures/small.slsh > "$G/compare-pipe-small.tsv" 2>/dev/null
 "$SLUSH" compare tests/fixtures/queries.faa tests/fixtures/small.slsh > "$G/compare-token-small.tsv" 2>/dev/null
 "$SLUSH" compare --header-format pipe --topk 3 tests/fixtures/queries.faa tests/fixtures/small.slsh > "$G/compare-topk.tsv" 2>/dev/null
 "$SLUSH" compare --header-format pipe tests/fixtures/nt-queries.faa tests/fixtures/nt.slsh > "$G/compare-nucleotide.tsv" 2>/dev/null
 
-# --- search (sketch + alignment) ---
-"$SLUSH" search --header-format pipe --refs tests/fixtures/refs.faa tests/fixtures/queries.faa tests/fixtures/small.slsh > "$G/search-basic.tsv" 2>/dev/null
-"$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/refs.faa tests/fixtures/queries.faa tests/fixtures/small.slsh > "$G/search-topk.tsv" 2>/dev/null
-"$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/refs.faa tests/fixtures/align-queries.faa tests/fixtures/small.slsh > "$G/align-fragments.tsv" 2>/dev/null
-"$SLUSH" search --header-format pipe --topk 3 --refs tests/fixtures/nt.faa tests/fixtures/nt-align-queries.faa tests/fixtures/nt.slsh > "$G/align-nucleotide.tsv" 2>/dev/null
-
-# --- bundle search (references come from the .seqs bundle) ---
-"$SLUSH" search --header-format pipe --topk 3 tests/fixtures/align-queries.faa "$G/bundle.slsh" > "$G/bundle-align.tsv" 2>/dev/null
+# --- search (positional .slshdb) ---
+"$SLUSH" search --header-format pipe tests/fixtures/queries.faa "$G/smalldb.slshdb" > "$G/search-basic.tsv" 2>/dev/null
+"$SLUSH" search --header-format pipe --topk 3 tests/fixtures/queries.faa "$G/smalldb.slshdb" > "$G/search-topk.tsv" 2>/dev/null
+"$SLUSH" search --header-format pipe --topk 3 tests/fixtures/align-queries.faa "$G/smalldb.slshdb" > "$G/align-fragments.tsv" 2>/dev/null
+"$SLUSH" search --header-format pipe --topk 3 tests/fixtures/nt-align-queries.faa "$G/ntdb.slshdb" > "$G/align-nucleotide.tsv" 2>/dev/null
 
 echo "golden files regenerated"

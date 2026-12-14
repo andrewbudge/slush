@@ -1,7 +1,7 @@
 index:	tests/fixtures/nt.slsh
-format:	v15
+format:	v16
 refs:	2
-file_size:	50880
+file_size:	33676
 kmer:	12
 alphabet:	nucleotide
 canonical:	true
@@ -11,4 +11,4 @@ fragment_bands:	51x5
 bucket_bits:	12
 bucket_slots_per_table:	4097
 hot_stride:	132
-sequences:	EXTERNAL via seqpt (tests/fixtures/nt.slsh.seqpt); not bundled
+sequences:	ABSENT (hash + metadata only)

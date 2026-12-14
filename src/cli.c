@@ -47,7 +47,7 @@ static void usage_index(FILE *out) {
         "  --canonical           use canonical k-mers (nucleotide only)\n"
         "  --bucket-bits N       hash bucket size as 2^N (default: adaptive\n"
         "                        by ref count, clamped 12..24)\n"
-        "  --bundle-sequences    bundle .seqs into the index\n"
+
         "  -h, --help            show this help\n",
         out);
 }
@@ -101,7 +101,6 @@ static void usage_search(FILE *out) {
         "  --min-len N           minimum query sequence length (default: 1)\n"
         "  --perf-stats          print performance statistics to stderr\n"
         "  --topk N              report at most N hits per query (default: all)\n"
-        "  --refs FASTA          reference sequences (auto-detected from .seqs/.seqpt)\n"
         "  --min-pident F        minimum percent identity for alignment (0.0–100.0)\n"
         "  --frag-occ-gate F     fragment occurrence frequency gate (0.0–1.0)\n"
         "  --threads N           worker threads (default: min(cpus,8); --threads\n"
@@ -146,7 +145,6 @@ static const ko_longopt_t index_opts[] = {
     {"alphabet", ko_required_argument, 'a'},
     {"canonical", ko_no_argument, 'C'},
     {"bucket-bits", ko_required_argument, 'B'},
-    {"bundle-sequences", ko_no_argument, 'Z'},
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
 };
@@ -169,7 +167,6 @@ static const ko_longopt_t search_opts[] = {
     {"min-len", ko_required_argument, 'm'},
     {"perf-stats", ko_no_argument, 'p'},
     {"topk", ko_required_argument, 'K'},
-    {"refs", ko_required_argument, 'r'},
     {"min-pident", ko_required_argument, 'd'},
     {"frag-occ-gate", ko_required_argument, 'g'},
     {"threads", ko_required_argument, 't'},
@@ -230,7 +227,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
     switch (cfg->cmd) {
         case SLUSH_CMD_INDEX:
             long_opts = index_opts;
-            short_opts = "H:m:L:S:P:k:b:a:CB:Zh";
+            short_opts = "H:m:L:S:P:k:b:a:CBh";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_CREATEDB:
@@ -240,7 +237,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
             break;
         case SLUSH_CMD_SEARCH:
             long_opts = search_opts;
-            short_opts = "H:s:m:pK:r:d:g:t:h";
+            short_opts = "H:s:m:pK:d:g:t:h";
             n_positionals = 3; /* QUERIES INDEX [OUTPUT] */
             break;
         case SLUSH_CMD_COMPARE:
@@ -265,7 +262,6 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
     int c;
     while ((c = ketopt(&s, argc, argv, 1, short_opts, long_opts)) >= 0) {
         switch (c) {
-            case 'r': cfg->refs = s.arg; break;
             case 'H':
                 if (strcmp(s.arg, "pipe") == 0) cfg->header_format = SLUSH_HEADER_PIPE;
                 else if (strcmp(s.arg, "token") == 0) cfg->header_format = SLUSH_HEADER_TOKEN;
@@ -284,7 +280,6 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
                 break;
             case 'C': cfg->canonical = 1; break;
             case 'B': cfg->bucket_bits = (int)parse_uint("bucket-bits", s.arg); break;
-            case 'Z': cfg->bundle_sequences = 1; break;
             case 's': cfg->sketch_score = parse_uint("sketch-score", s.arg); break;
             case 'K': cfg->topk = (int)parse_uint("topk", s.arg); break;
             case 'd': cfg->min_pident = parse_double("min-pident", s.arg); break;

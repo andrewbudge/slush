@@ -1,6 +1,18 @@
 {
+  "A": {
+    "n": 494,
+    "hits": 494,
+    "genome_correct": 493,
+    "locus_correct": 493,
+    "pid_sum": 46924.91,
+    "pid_n": 494,
+    "hit_rate": 1.0,
+    "genome_precision": 0.998,
+    "locus_precision": 0.998,
+    "mean_pident": 94.99
+  },
   "U": {
-    "n": 567,
+    "n": 84,
     "hits": 0,
     "genome_correct": 0,
     "locus_correct": 0,
@@ -12,15 +24,15 @@
     "mean_pident": null
   },
   "F": {
-    "n": 69,
-    "hits": 69,
-    "genome_correct": 66,
-    "locus_correct": 66,
-    "pid_sum": 6775.039999999999,
-    "pid_n": 69,
+    "n": 58,
+    "hits": 58,
+    "genome_correct": 55,
+    "locus_correct": 55,
+    "pid_sum": 5431.88,
+    "pid_n": 58,
     "hit_rate": 1.0,
-    "genome_precision": 0.9565,
-    "locus_precision": 0.9565,
-    "mean_pident": 98.19
+    "genome_precision": 0.9483,
+    "locus_precision": 0.9483,
+    "mean_pident": 93.65
   }
 }

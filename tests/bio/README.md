@@ -5,8 +5,8 @@ metagenome and scores the hits against the golden BAM truth.
 
 Dataset: `dev/bio` by default (gitignored) or `SLUSH_BIO_DATA`. Expected layout:
 
-- `index.slsh` (+ `.seqpt`) – reference CDS sketch index
-- `refs.faa` – reference CDS sequences for alignment
+- `refs.faa` – reference CDS sequences (the harness builds the v16
+  `.slsh` compare index and the `.slshdb` search database from it)
 - `reads.fq.gz` – nanopore reads
 - `truth.bam` – golden BAM placements
 - `panel/` – NCBI dataset dirs for CDS truth lookups (`SLUSH_BIO_PANEL` overrides)
@@ -17,5 +17,10 @@ against the BAM placement, and mean pident for alignment mode. `compare.py`
 checks the run against the recorded baselines in `baseline/` with ±5% hit
 count, ±0.02 genome precision and ±0.5 pident tolerance.
 
-Regenerate the baselines after an intentional behavior change by rerunning both
-modes and replacing `baseline/sketch.json` / `baseline/align.json`.
+Regenerate the baselines after an intentional behavior change with
+`SLUSH_BIO_UPDATE=1 make check-bio`.
+
+Note the split semantics: `sketch` mode is Tier-1 compare only
+(whole-sequence near-exact; most 1–4 kb reads correctly do not hit),
+while `align` mode is positional `.slshdb` search (CDS loci contained
+in reads hit at ~5% nanopore error). Baselines reflect that.

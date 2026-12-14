@@ -18,7 +18,7 @@
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
-#define PLSH_VERSION 15u
+#define PLSH_VERSION 16u
 
 typedef struct {
     char *id, *accession, *organism;
@@ -240,7 +240,7 @@ static void write_buckets64(FILE *f, const Post64 *p, size_t n, unsigned bits) {
 }
 
 static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
-                       uint64_t n, int has_seqpt, int has_seqs) {
+                       uint64_t n, uint32_t version) {
     const char *base = strrchr(cfg->output, '/');
     base = base ? base + 1 : cfg->output;
     char esc[1024];
@@ -259,11 +259,11 @@ static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
                 "  \"params\": {\"kmer\": %d, \"bins\": %d, \"bucket_bits\": %u, "
                 "\"alphabet\": \"%s\", \"canonical\": %s},\n"
                 "  \"components\": {\"index\": \"%s\", \"seqpt\": %s, \"seqs\": %s}\n}\n",
-                PLSH_VERSION, (unsigned long long)n, params->sketch.k, params->sketch.bins,
+                version, (unsigned long long)n, params->sketch.k, params->sketch.bins,
                 params->bucket_bits,
                 params->sketch.alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide",
                 params->sketch.canonical ? "true" : "false", esc,
-                has_seqpt ? "true" : "false", has_seqs ? "true" : "false");
+                "false", "false");
         fclose(f);
     }
     XFREE(path);
@@ -304,6 +304,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     if (params.bucket_bits < 1 || params.bucket_bits > 28) slush_die("invalid bucket bits");
     if (cfg->shards > 1)
         slush_warn("--shards is not implemented in the C writer; using a single pass");
+    uint32_t version = PLSH_VERSION; /* v16: compare-only, no fragment tier */
 
     size_t floorlen = params.sketch.k > 6 ? (size_t)params.sketch.k : 6;
     size_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
@@ -359,48 +360,6 @@ int slush_cmd_index(const SlushConfig *cfg) {
     XFREE(srcs);
     if (n >= (1ULL << 32)) slush_die("n_hits exceeds u32 ref ids");
 
-    if (cfg->bundle_sequences) {
-        char *bpath = index_suffix(cfg->output, ".seqs");
-        FILE *bf = fopen(bpath, "wb");
-        if (bf == NULL) slush_die("cannot create %s", bpath);
-        XFREE(bpath);
-        fwrite("SSEQ", 1, 4, bf);
-        put32(bf, 1);
-        put64(bf, n);
-        uint64_t *offs = xmalloc((n + 1) * sizeof(uint64_t));
-        uint64_t pos = 16;
-        offs[0] = 16;
-        /* Re-read with kseq (plain or gzipped) and replicate the first-pass
-         * filtering so record i matches hit i. */
-        gzFile sfp = gzopen(cfg->input, "rb");
-        if (sfp == NULL) slush_die("cannot reopen %s", cfg->input);
-        kseq_t *sks = kseq_init(sfp);
-        size_t written = 0;
-        while (written < n && kseq_read(sks) >= 0) {
-            size_t epos = 0, nlen = 0;
-            uint8_t *seq = slush_normalize((const uint8_t *)sks->seq.s, (size_t)sks->seq.l,
-                                           &params.sketch, &nlen, &epos);
-            if (seq == NULL) continue;
-            if (nlen < minlen) { XFREE(seq); continue; }
-            size_t cap = ZSTD_compressBound(nlen);
-            void *packed = xmalloc(cap ? cap : 1);
-            size_t clen = ZSTD_compress(packed, cap, seq, nlen, 3);
-            if (ZSTD_isError(clen)) slush_die("zstd compression failed: %s", ZSTD_getErrorName(clen));
-            fwrite(packed, 1, clen, bf);
-            pos += clen;
-            offs[++written] = pos;
-            XFREE(packed);
-            XFREE(seq);
-        }
-        kseq_destroy(sks);
-        gzclose(sfp);
-        if (written != n) slush_die("bundle: wrote %zu of %zu refs", written, n);
-        for (size_t i = 0; i <= n; i++) put64(bf, offs[i]);
-        put64(bf, pos);
-        fclose(bf);
-        XFREE(offs);
-    }
-
     /* Adaptive bucket count when not specified: size the bucket arrays
      * to the posting volume (~4 entries/bucket on the largest table)
      * instead of a fixed 2^20/2^24. At 20k protein refs this shrinks
@@ -423,12 +382,12 @@ int slush_cmd_index(const SlushConfig *cfg) {
     size_t frag_bands = slush_frag_bands(&params.sketch);
     size_t stride = slush_sketch_bytes(&params.sketch) + 4;
     put32(f, 0x48534C50u); /* "PLSH" little-endian */
-    put32(f, PLSH_VERSION);
+    put32(f, version);
     put64(f, n);
     put32(f, (uint32_t)stride);
     put32(f, params.bucket_bits);
     put64(f, n * 12);
-    put64(f, n * frag_bands * 8);
+    put64(f, 0); /* frag_len: no fragment tier in v16 */
     put32(f, (uint32_t)params.sketch.k);
     put32(f, (uint32_t)params.sketch.bins);
     put32(f, (uint32_t)params.sketch.alphabet);
@@ -453,7 +412,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
         size_t nbk = slush_band_keys(hits[i].sketch, &params.sketch, bk);
         size_t nfk = slush_frag_keys(hits[i].sketch, &params.sketch, fk);
         for (size_t j = 0; j < nbk; j++) { band[nb].key = bk[j]; band[nb].rid = (uint32_t)i; nb++; }
-        for (size_t j = 0; j < nfk; j++) { frag[nf].key = fk[j]; frag[nf].rid = (uint32_t)i; nf++; }
+        (void)nfk; /* no fragment postings in v16 */
         exact[i].key = hits[i].exact_key;
         exact[i].rid = (uint32_t)i;
         postcard_str(cold, hits[i].id);
@@ -475,8 +434,6 @@ int slush_cmd_index(const SlushConfig *cfg) {
     for (size_t i = 0; i < nb; i++) { put32(f, band[i].key); put32(f, band[i].rid); }
     write_buckets32(f, band, nb, params.bucket_bits);
     XFREE(band);
-    for (size_t i = 0; i < nf; i++) { put32(f, frag[i].key); put32(f, frag[i].rid); }
-    write_buckets32(f, frag, nf, params.bucket_bits);
     XFREE(frag);
     for (size_t i = 0; i < n; i++) { put64(f, exact[i].key); put32(f, exact[i].rid); }
     write_buckets64(f, exact, n, params.bucket_bits);
@@ -489,20 +446,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     fclose(cold);
     fclose(f);
 
-    int has_seqpt = 0;
-    for (size_t i = 0; i < n; i++) if (hits[i].src_len > 0) { has_seqpt = 1; break; }
-    if (has_seqpt) {
-        char *sp = index_suffix(cfg->output, ".seqpt");
-        FILE *sf = fopen(sp, "wb");
-        if (sf == NULL) slush_die("cannot create %s", sp);
-        fwrite("SLPT", 1, 4, sf);
-        put32(sf, 1);
-        put64(sf, n);
-        for (size_t i = 0; i < n; i++) { put64(sf, hits[i].src_off); put64(sf, hits[i].src_len); }
-        fclose(sf);
-        XFREE(sp);
-    }
-    write_meta(cfg, &params, n, has_seqpt, cfg->bundle_sequences ? 1 : 0);
+    write_meta(cfg, &params, n, version);
     LOG("%zu refs indexed (%zu short, %zu invalid)", n, skipped_short, skipped_invalid);
     free_hits(hits, n);
     return 0;

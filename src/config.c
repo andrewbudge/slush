@@ -7,7 +7,6 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->input = NULL;
     cfg->output = NULL;
     cfg->index = NULL;
-    cfg->refs = NULL;
     cfg->profile = "protein";
     cfg->header_format = SLUSH_HEADER_TOKEN;
     cfg->alphabet = SLUSH_ALPHA_PROTEIN;
@@ -18,7 +17,6 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->bins = -1;
     cfg->bucket_bits = -1;
     cfg->canonical = 0;
-    cfg->bundle_sequences = 0;
     cfg->sketch_score = 61;
     cfg->topk = 1;
     cfg->min_pident = 90.0;

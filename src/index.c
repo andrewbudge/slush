@@ -13,7 +13,7 @@
 #include <zstd.h>
 
 #define PLSH_MAGIC "PLSH"
-#define PLSH_VERSION 15u
+#define PLSH_VERSION 16u
 #define PLSH_HEADER_LEN 56u
 #define MAX_BUCKET_BITS 28u
 
@@ -100,8 +100,9 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     uint32_t version = rd32(b + 4);
     if (version != PLSH_VERSION)
         return load_fail(idx, err, errsz,
-                         "unsupported version %u (expected %u: re-index your references)",
+                         "unsupported version %u (expected %u; re-index your references)",
                          version, PLSH_VERSION);
+    idx->version = version;
 
     uint64_t n_hits64 = rd64(b + 8);
     if (n_hits64 >= (1ULL << 32))
@@ -168,10 +169,9 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     if (advance(&cur, bands_len, idx->map_len, &start, idx, err, errsz, "band postings") != 0) return -1;
     if (advance(&cur, bucket_bytes, idx->map_len, &idx->band_buckets_off, idx, err, errsz,
                 "band bucket array") != 0) return -1;
-    if (advance(&cur, frag_len, idx->map_len, &idx->frag_off, idx, err, errsz,
-                "fragment postings") != 0) return -1;
-    if (advance(&cur, bucket_bytes, idx->map_len, &idx->frag_buckets_off, idx, err, errsz,
-                "fragment bucket array") != 0) return -1;
+    /* v16 has no fragment tier: frag table stays empty. */
+    idx->frag_off = cur;
+    idx->frag_buckets_off = cur;
     if (advance(&cur, exact_len, idx->map_len, &idx->exact_off, idx, err, errsz,
                 "exact postings") != 0) return -1;
     if (advance(&cur, bucket_bytes, idx->map_len, &idx->exact_buckets_off, idx, err, errsz,
@@ -180,8 +180,6 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
 
     if (validate_buckets(b + idx->band_buckets_off, bucket_slots, (uint32_t)band_count,
                          "band buckets", idx, err, errsz) != 0) return -1;
-    if (validate_buckets(b + idx->frag_buckets_off, bucket_slots, (uint32_t)frag_count,
-                         "fragment buckets", idx, err, errsz) != 0) return -1;
     if (validate_buckets(b + idx->exact_buckets_off, bucket_slots, (uint32_t)exact_count,
                          "exact buckets", idx, err, errsz) != 0) return -1;
 
@@ -199,170 +197,15 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     const char *no_hp2 = getenv("SLUSH_NO_HUGEPAGE");
     if (no_hp2 == NULL || no_hp2[0] == '0') {
         (void)madvise((void *)(b + idx->band_buckets_off), bucket_bytes, MADV_WILLNEED);
-        (void)madvise((void *)(b + idx->frag_buckets_off), bucket_bytes, MADV_WILLNEED);
         (void)madvise((void *)(b + idx->exact_buckets_off), bucket_bytes, MADV_WILLNEED);
     }
 
     init_postings(&idx->bands, b + idx->bands_off + 8, band_count,
                   b + idx->band_buckets_off, bucket_bits, 32, 8);
-    init_postings(&idx->frag, b + idx->frag_off, frag_count,
-                  b + idx->frag_buckets_off, bucket_bits, 32, 8);
+    (void)frag_len; (void)frag_count;
+    init_postings(&idx->frag, NULL, 0, NULL, bucket_bits, 32, 8);
     init_postings(&idx->exact, b + idx->exact_off, exact_count,
                   b + idx->exact_buckets_off, bucket_bits, 64, 12);
-    return 0;
-}
-
-static char *index_suffix(const char *path, const char *suffix) {
-    size_t n = strlen(path), m = strlen(suffix);
-    char *out = xmalloc(n + m + 1);
-    memcpy(out, path, n);
-    memcpy(out + n, suffix, m + 1);
-    return out;
-}
-
-int slush_sidecar_load(SlushSidecar *s, const char *index_path, uint64_t expected_n,
-                       char *err, size_t errsz) {
-    memset(s, 0, sizeof(*s));
-    s->fd = -1;
-    s->map = MAP_FAILED;
-    char *path = index_suffix(index_path, ".seqpt");
-    s->fd = open(path, O_RDONLY);
-    if (s->fd < 0) {
-        snprintf(err, errsz, "cannot open sidecar %s: %s", path, strerror(errno));
-        XFREE(path);
-        return -1;
-    }
-    struct stat st;
-    if (fstat(s->fd, &st) != 0 || st.st_size < 16) {
-        snprintf(err, errsz, "truncated sidecar %s", path);
-        XFREE(path);
-        slush_sidecar_close(s);
-        return -1;
-    }
-    s->len = (size_t)st.st_size;
-    s->map = mmap(NULL, s->len, PROT_READ, MAP_PRIVATE, s->fd, 0);
-    XFREE(path);
-    if (s->map == MAP_FAILED) {
-        snprintf(err, errsz, "sidecar mmap failed: %s", strerror(errno));
-        slush_sidecar_close(s);
-        return -1;
-    }
-    if (memcmp(s->map, "SLPT", 4) != 0 || rd32(s->map + 4) != 1) {
-        snprintf(err, errsz, "bad sidecar magic or version");
-        slush_sidecar_close(s);
-        return -1;
-    }
-    s->n = rd64(s->map + 8);
-    if (s->n != expected_n) {
-        snprintf(err, errsz, "sidecar n_refs %llu != index n_hits %llu",
-                 (unsigned long long)s->n, (unsigned long long)expected_n);
-        slush_sidecar_close(s);
-        return -1;
-    }
-    if (s->len < 16 + (size_t)s->n * 16) {
-        snprintf(err, errsz, "truncated sidecar");
-        slush_sidecar_close(s);
-        return -1;
-    }
-    return 0;
-}
-
-void slush_sidecar_close(SlushSidecar *s) {
-    if (s->map != NULL && s->map != MAP_FAILED) {
-        munmap((void *)s->map, s->len);
-        s->map = NULL;
-    }
-    if (s->fd >= 0) {
-        close(s->fd);
-        s->fd = -1;
-    }
-}
-
-int slush_sidecar_fetch(const SlushSidecar *s, const uint8_t *fasta, size_t fasta_len,
-                        uint32_t rid, const uint8_t **out, size_t *out_len) {
-    if ((uint64_t)rid >= s->n) return -1;
-    const uint8_t *base = s->map + 16 + (size_t)rid * 16;
-    uint64_t off = rd64(base), len = rd64(base + 8);
-    if (len == 0 || off > fasta_len || len > fasta_len - off) return -1;
-    *out = fasta + (size_t)off;
-    *out_len = (size_t)len;
-    return 0;
-}
-
-int slush_bundle_load(SlushBundle *b, const char *index_path, uint64_t expected_n,
-                      char *err, size_t errsz) {
-    memset(b, 0, sizeof(*b));
-    b->fd = -1;
-    b->map = MAP_FAILED;
-    char *path = index_suffix(index_path, ".seqs");
-    b->fd = open(path, O_RDONLY);
-    if (b->fd < 0) {
-        snprintf(err, errsz, "cannot open bundle %s", path);
-        XFREE(path);
-        return -1;
-    }
-    struct stat st;
-    if (fstat(b->fd, &st) != 0 || st.st_size < 24) {
-        snprintf(err, errsz, "truncated bundle");
-        XFREE(path);
-        slush_bundle_close(b);
-        return -1;
-    }
-    b->len = (size_t)st.st_size;
-    b->map = mmap(NULL, b->len, PROT_READ, MAP_PRIVATE, b->fd, 0);
-    XFREE(path);
-    if (b->map == MAP_FAILED) {
-        snprintf(err, errsz, "bundle mmap failed");
-        slush_bundle_close(b);
-        return -1;
-    }
-    if (memcmp(b->map, "SSEQ", 4) != 0 || rd32(b->map + 4) != 1) {
-        snprintf(err, errsz, "bad bundle magic or version");
-        slush_bundle_close(b);
-        return -1;
-    }
-    b->n = rd64(b->map + 8);
-    if (b->n != expected_n) {
-        snprintf(err, errsz, "bundle n_refs %llu != index n_hits %llu",
-                 (unsigned long long)b->n, (unsigned long long)expected_n);
-        slush_bundle_close(b);
-        return -1;
-    }
-    size_t footer = b->len - 8;
-    b->offsets_start = (size_t)rd64(b->map + footer);
-    if (b->offsets_start > footer || footer - b->offsets_start != (size_t)(b->n + 1) * 8) {
-        snprintf(err, errsz, "bundle offsets table size mismatch");
-        slush_bundle_close(b);
-        return -1;
-    }
-    return 0;
-}
-
-void slush_bundle_close(SlushBundle *b) {
-    if (b->map != NULL && b->map != MAP_FAILED) {
-        munmap((void *)b->map, b->len);
-        b->map = NULL;
-    }
-    if (b->fd >= 0) {
-        close(b->fd);
-        b->fd = -1;
-    }
-}
-
-int slush_bundle_fetch(const SlushBundle *b, uint32_t rid, uint8_t **out, size_t *out_len) {
-    if ((uint64_t)rid >= b->n) return -1;
-    const uint8_t *base = b->map + b->offsets_start + (size_t)rid * 8;
-    size_t start = (size_t)rd64(base), end = (size_t)rd64(base + 8);
-    if (start > end || end > b->offsets_start) return -1;
-    size_t frame_len = end - start;
-    unsigned long long raw = ZSTD_getFrameContentSize(b->map + start, frame_len);
-    if (raw == ZSTD_CONTENTSIZE_ERROR || raw == ZSTD_CONTENTSIZE_UNKNOWN || raw > SIZE_MAX)
-        return -1;
-    uint8_t *buf = xmalloc(raw ? (size_t)raw : 1);
-    size_t got = ZSTD_decompress(buf, (size_t)raw, b->map + start, frame_len);
-    if (ZSTD_isError(got) || got != raw) { XFREE(buf); return -1; }
-    *out = buf;
-    *out_len = got;
     return 0;
 }
 
