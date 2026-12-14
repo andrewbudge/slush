@@ -18,6 +18,12 @@ typedef struct {
 int slush_align(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
                 SlushAlphabet alphabet, SlushAlignMode mode, SlushAlignment *out);
 
+/* ksw2 global alignment (BLOSUM62 protein / match-mismatch nt).
+ * Returns 0 when unavailable for these inputs (e.g. ambiguous nt
+ * bytes); scores are identical to the scalar global DP. */
+int slush_align_gg2(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
+                    SlushAlphabet alphabet, SlushAlignment *out);
+
 /* Sum of diagonal scores for an identical sequence (trivial C-hit evidence). */
 int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet);
 

@@ -44,24 +44,31 @@ static int aa_index(uint8_t b) {
     }
 }
 
-/* 26x26 int8 ksw2 matrix: standard residues use BLOSUM62, non-standard
- * follow pair_score (X/X=-1, Z/Z=4, other equal=1). */
-static int8_t ksw_matrix[26 * 26];
+/* 27x27 int8 ksw2 matrix: symbols 0-25 are 'A'-'Z', 26 is '*'.
+ * Standard residues use BLOSUM62, non-standard follow pair_score
+ * (X/X=-1, Z/Z=4, other equal=1). The '*' symbol exists because
+ * normalized protein sequences may contain it, and encoding it as 20
+ * conflated it with 'U' (scored as a match where pair_score gives -1;
+ * caught by the equivalence fuzz test). */
+#define KSW_SYMBOLS 27
+static int8_t ksw_matrix[KSW_SYMBOLS * KSW_SYMBOLS];
 static pthread_once_t ksw_once = PTHREAD_ONCE_INIT;
 static const char AA_ORDER[] = "ARNDCQEGHILKMFPSTWYV";
 
 static void init_ksw_matrix(void) {
-    for (int i = 0; i < 26; i++) {
-        for (int j = 0; j < 26; j++) {
+    static const char SYMS[KSW_SYMBOLS + 1] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ*";
+    for (int i = 0; i < KSW_SYMBOLS; i++) {
+        for (int j = 0; j < KSW_SYMBOLS; j++) {
             int vi = -1, vj = -1;
             for (int k = 0; k < 20; k++) {
-                if (AA_ORDER[k] == 'A' + i) vi = k;
-                if (AA_ORDER[k] == 'A' + j) vj = k;
+                if (AA_ORDER[k] == SYMS[i]) vi = k;
+                if (AA_ORDER[k] == SYMS[j]) vj = k;
             }
-            if (vi >= 0 && vj >= 0) ksw_matrix[i * 26 + j] = (int8_t)BLOSUM62[vi][vj];
-            else if (i == j) ksw_matrix[i * 26 + j] =
-                ('A' + i == 'X') ? -1 : ('A' + i == 'Z') ? 4 : 1;
-            else ksw_matrix[i * 26 + j] = -1;
+            if (vi >= 0 && vj >= 0)
+                ksw_matrix[i * KSW_SYMBOLS + j] = (int8_t)BLOSUM62[vi][vj];
+            else if (i == j) ksw_matrix[i * KSW_SYMBOLS + j] =
+                SYMS[i] == 'X' ? -1 : SYMS[i] == 'Z' ? 4 : 1;
+            else ksw_matrix[i * KSW_SYMBOLS + j] = -1;
         }
     }
 }
@@ -99,17 +106,53 @@ static int pair_score(uint8_t a, uint8_t b, SlushAlphabet alpha) {
 /* SIMD global alignment via ksw2 (minimap2's SSE2 kernel).
  * Linear -5 gap cost via affine gapo=0, gape=5.
  * Falls through for local mode and nucleotide (scalar DP handles those). */
-static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
-                      SlushAlphabet alpha, SlushAlignMode mode, SlushAlignment *out) {
-    if (mode != SLUSH_ALIGN_GLOBAL || alpha != SLUSH_ALPHA_PROTEIN) return 0;
+static const int8_t NT_MAT5[25] = {
+    2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
+};
+
+static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                          SlushAlphabet alpha, SlushAlignment *out) {
     if (n == 0 || m == 0 || n > INT32_MAX || m > INT32_MAX) return 0;
-    pthread_once(&ksw_once, init_ksw_matrix);
     uint8_t *qe = xmalloc(n), *te = xmalloc(m);
-    for (size_t i = 0; i < n; i++) qe[i] = (q[i] >= 'A' && q[i] <= 'Z') ? (uint8_t)(q[i] - 'A') : 20;
-    for (size_t i = 0; i < m; i++) te[i] = (t[i] >= 'A' && t[i] <= 'Z') ? (uint8_t)(t[i] - 'A') : 20;
+    int nsym;
+    const int8_t *mat;
+    if (alpha == SLUSH_ALPHA_PROTEIN) {
+        pthread_once(&ksw_once, init_ksw_matrix);
+        for (size_t i = 0; i < n; i++)
+            qe[i] = (q[i] >= 'A' && q[i] <= 'Z') ? (uint8_t)(q[i] - 'A')
+                    : q[i] == '*' ? 26 : 20;
+        for (size_t i = 0; i < m; i++)
+            te[i] = (t[i] >= 'A' && t[i] <= 'Z') ? (uint8_t)(t[i] - 'A')
+                    : t[i] == '*' ? 26 : 20;
+        nsym = KSW_SYMBOLS;
+        mat = ksw_matrix;
+    } else {
+        /* ACGT fast path (U counts as T, matching pair_score); any
+         * ambiguous byte falls back to scalar DP (return 0). */
+        for (size_t i = 0; i < n; i++) {
+            switch (q[i]) {
+                case 'A': qe[i] = 0; break;
+                case 'C': qe[i] = 1; break;
+                case 'G': qe[i] = 2; break;
+                case 'T': case 'U': qe[i] = 3; break;
+                default: XFREE(qe); XFREE(te); return 0;
+            }
+        }
+        for (size_t i = 0; i < m; i++) {
+            switch (t[i]) {
+                case 'A': te[i] = 0; break;
+                case 'C': te[i] = 1; break;
+                case 'G': te[i] = 2; break;
+                case 'T': case 'U': te[i] = 3; break;
+                default: XFREE(qe); XFREE(te); return 0;
+            }
+        }
+        nsym = 5;
+        mat = NT_MAT5;
+    }
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
-    int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, 26, ksw_matrix,
+    int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
                             0, 5, -1, &m_cig, &n_cig, &cig);
     if (cig == NULL) { XFREE(qe); XFREE(te); return 0; }
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
@@ -133,6 +176,21 @@ static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
     return aln_len != 0;
 }
 
+static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                      SlushAlphabet alpha, SlushAlignMode mode, SlushAlignment *out) {
+    if (mode != SLUSH_ALIGN_GLOBAL || alpha != SLUSH_ALPHA_PROTEIN) return 0;
+    return align_gg2_ksw2(q, n, t, m, alpha, out);
+}
+
+/* Public ksw2 global alignment for interpreter-style callers (db.c):
+ * protein via the 27-symbol BLOSUM62 matrix, nucleotide via a 5-symbol
+ * match/mismatch matrix (ACGT-only; ambiguous bytes return 0 so the
+ * caller falls back to scalar DP with exact pair_score semantics). */
+int slush_align_gg2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                    SlushAlphabet alpha, SlushAlignment *out) {
+    return align_gg2_ksw2(q, n, t, m, alpha, out);
+}
+
 #define MAX_ALIGN_CELLS 16000000u
 #define MAX_BANDED_CELLS 64000000u
 #define NEG_INF (-1000000000)
@@ -143,6 +201,51 @@ static int bases_match(uint8_t a, uint8_t b, SlushAlphabet alpha) {
         return na == nb;
     }
     return a == b;
+}
+
+/* Per-alignment residue encoding for the scalar DP inner loops:
+ * encode both sequences once (O(n+m)) instead of aa_index/BLOSUM
+ * lookups per cell (O(n*m)). Protein codes: 0-19 standard residues,
+ * 20+b for any other byte b, scored via pair_mat (built from
+ * pair_score itself, so semantics are identical). Nucleotide codes
+ * are the U-normalized byte; score is match/mismatch by equality. */
+#define PAIR_CODES 276
+static int8_t pair_mat[PAIR_CODES * PAIR_CODES];
+static pthread_once_t pair_once = PTHREAD_ONCE_INIT;
+
+static int pair_code(uint8_t b) {
+    int ix = aa_index(b);
+    return ix >= 0 ? ix : 20 + b;
+}
+
+static void init_pair_mat(void) {
+    for (int a = 0; a < 256; a++)
+        for (int b = 0; b < 256; b++)
+            pair_mat[pair_code((uint8_t)a) * PAIR_CODES + pair_code((uint8_t)b)] =
+                (int8_t)pair_score((uint8_t)a, (uint8_t)b, SLUSH_ALPHA_PROTEIN);
+}
+
+static __thread uint16_t *enc_q_buf, *enc_t_buf;
+static __thread size_t enc_cap;
+
+static void encode_pair(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                        SlushAlphabet alpha, const uint16_t **qe_out, const uint16_t **te_out) {
+    size_t need = n > m ? n : m;
+    if (need > enc_cap) {
+        enc_q_buf = xrealloc(enc_q_buf, need * sizeof(uint16_t));
+        enc_t_buf = xrealloc(enc_t_buf, need * sizeof(uint16_t));
+        enc_cap = need;
+    }
+    if (alpha == SLUSH_ALPHA_PROTEIN) {
+        pthread_once(&pair_once, init_pair_mat);
+        for (size_t i = 0; i < n; i++) enc_q_buf[i] = (uint16_t)pair_code(q[i]);
+        for (size_t i = 0; i < m; i++) enc_t_buf[i] = (uint16_t)pair_code(t[i]);
+    } else {
+        for (size_t i = 0; i < n; i++) enc_q_buf[i] = q[i] == 'U' ? 'T' : q[i];
+        for (size_t i = 0; i < m; i++) enc_t_buf[i] = t[i] == 'U' ? 'T' : t[i];
+    }
+    *qe_out = enc_q_buf;
+    *te_out = enc_t_buf;
 }
 
 /* Reusable per-thread DP scratch. */
@@ -162,19 +265,33 @@ static void ensure_dp_buffers(size_t cells) {
 void slush_align_thread_cleanup(void) {
     free(score_buf);
     free(dir_buf);
+    free(enc_q_buf);
+    free(enc_t_buf);
     score_buf = NULL;
     dir_buf = NULL;
+    enc_q_buf = NULL;
+    enc_t_buf = NULL;
     buf_cap = 0;
+    enc_cap = 0;
 }
 
 static void finish_traceback(size_t i, size_t j, size_t q_end, size_t s_end,
                              const uint8_t *query, const uint8_t *target,
                              SlushAlphabet alpha, const uint8_t *dir, size_t width,
                              long dmin, int banded, int32_t score_at_end,
-                             SlushAlignment *out) {
+                             SlushAlignment *out, int *edge_touch) {
     size_t matches = 0, aln_len = 0, q_aln = 0, t_aln = 0;
+    if (edge_touch) *edge_touch = 0;
+    long dmax_edge = dmin + (long)width - 1;
     while (i > 0 || j > 0) {
         long d = (long)i - (long)j;
+        /* A banded path that touches the band edge (other than at the
+         * endpoint cell where traceback starts) may be suboptimal: the
+         * true optimum may leave the band there. Caller falls back to
+         * exact DP when this is set. */
+        if (edge_touch && banded && (i != q_end || j != s_end)
+            && (d == dmin || d == dmax_edge))
+            *edge_touch = 1;
         uint8_t dv;
         if (banded) {
             if (d < dmin || d >= dmin + (long)width) break;
@@ -220,12 +337,17 @@ static int align_full(const uint8_t *query, size_t n, const uint8_t *target, siz
         for (size_t i = 1; i <= n; i++) { score[i * w] = (int32_t)i * gap; dir[i * w] = 1; }
         for (size_t j = 1; j <= m; j++) { score[j] = (int32_t)j * gap; dir[j] = 2; }
     }
+    const uint16_t *qe, *te;
+    encode_pair(query, n, target, m, alpha, &qe, &te);
+    const int is_prot = alpha == SLUSH_ALPHA_PROTEIN;
     int32_t best = INT32_MIN;
     size_t bi = 0, bj = 0;
     for (size_t i = 1; i <= n; i++) {
         for (size_t j = 1; j <= m; j++) {
             size_t at = i * w + j;
-            int32_t v = score[at - w - 1] + pair_score(query[i - 1], target[j - 1], alpha);
+            int32_t v = score[at - w - 1]
+                      + (is_prot ? pair_mat[qe[i - 1] * PAIR_CODES + te[j - 1]]
+                                 : (qe[i - 1] == te[j - 1] ? 2 : -3));
             uint8_t d = 0;
             int32_t up = score[at - w] + gap, left = score[at - 1] + gap;
             if (up > v) { v = up; d = 1; }
@@ -238,13 +360,13 @@ static int align_full(const uint8_t *query, size_t n, const uint8_t *target, siz
     }
     size_t ei = local ? bi : n, ej = local ? bj : m;
     int32_t end_score = score[ei * w + ej];
-    finish_traceback(ei, ej, ei, ej, query, target, alpha, dir, w, 0, 0, end_score, out);
+    finish_traceback(ei, ej, ei, ej, query, target, alpha, dir, w, 0, 0, end_score, out, NULL);
     return out->aln_len != 0;
 }
 
 static int align_banded(const uint8_t *query, size_t n, const uint8_t *target, size_t m,
                         SlushAlphabet alpha, SlushAlignMode mode, long dmin, long dmax,
-                        SlushAlignment *out) {
+                        SlushAlignment *out, int *edge_touch) {
     if (n == 0 || m == 0 || dmax < dmin) return 0;
     size_t width = (size_t)(dmax - dmin + 1);
     if ((double)(n + 1) * (double)width > MAX_BANDED_CELLS) return 0;
@@ -272,6 +394,9 @@ static int align_banded(const uint8_t *query, size_t n, const uint8_t *target, s
             dir[at] = local ? 3 : 1;
         }
     }
+    const uint16_t *qe, *te;
+    encode_pair(query, n, target, m, alpha, &qe, &te);
+    const int is_prot = alpha == SLUSH_ALPHA_PROTEIN;
     int32_t best = INT32_MIN;
     size_t bi = 0, bj = 0;
     for (size_t i = 1; i <= n; i++) {
@@ -285,7 +410,8 @@ static int align_banded(const uint8_t *query, size_t n, const uint8_t *target, s
             uint8_t dv = 3;
             int32_t diag = score[(i - 1) * width + (size_t)(d - dmin)];
             if (diag > NEG_INF / 2) {
-                v = diag + pair_score(query[i - 1], target[j - 1], alpha);
+                v = diag + (is_prot ? pair_mat[qe[i - 1] * PAIR_CODES + te[j - 1]]
+                                    : (qe[i - 1] == te[j - 1] ? 2 : -3));
                 dv = 0;
             }
             if (d - 1 >= dmin) {
@@ -307,7 +433,7 @@ static int align_banded(const uint8_t *query, size_t n, const uint8_t *target, s
     int ok = de >= in_lo && de <= in_hi;
     int32_t end_score = ok ? score[ei * width + (size_t)(de - dmin)] : 0;
     if (ok && end_score > NEG_INF / 2)
-        finish_traceback(ei, ej, ei, ej, query, target, alpha, dir, width, dmin, 1, end_score, out);
+        finish_traceback(ei, ej, ei, ej, query, target, alpha, dir, width, dmin, 1, end_score, out, edge_touch);
     return ok && out->aln_len != 0;
 }
 
@@ -349,7 +475,8 @@ static int cmp_vote(const void *a, const void *b) {
 }
 
 static int anchor_diagonal(const uint8_t *q, size_t qlen, const uint8_t *t, size_t tlen,
-                           SlushAlphabet alpha, long *out) {
+                           SlushAlphabet alpha, long *out, size_t *out_best,
+                           size_t *out_second) {
     size_t k = alpha == SLUSH_ALPHA_NUCLEOTIDE ? 12 : 5;
     if (qlen < k || tlen < k) return 0;
     size_t nt = tlen - k + 1;
@@ -395,6 +522,8 @@ static int anchor_diagonal(const uint8_t *q, size_t qlen, const uint8_t *t, size
     if (nv > 0) {
         qsort(votes, nv, sizeof(Vote), cmp_vote);
         *out = votes[0].d;
+        if (out_best) *out_best = votes[0].votes;
+        if (out_second) *out_second = nv > 1 ? votes[1].votes : 0;
         found = 1;
     }
     XFREE(votes);
@@ -407,13 +536,21 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     if (n == 0 || m == 0) return 0;
     double full_cells = (double)(n + 1) * (double)(m + 1);
     if (full_cells <= MAX_ALIGN_CELLS) {
+        /* SIMD global first for protein: ksw2 SSE beats the scalar banded
+         * DP even unbanded at these sizes, and skips anchor voting.
+         * (Scores are identical; rare tied-optimal CIGARs may differ —
+         * make check validates the golden fixtures.) */
+        if (mode == SLUSH_ALIGN_GLOBAL && alpha == SLUSH_ALPHA_PROTEIN
+            && align_simd(q, n, t, m, alpha, mode, out))
+            return 1;
         /* Large matrix: try an exact band around the best-voted diagonal first
          * when the band covers a small fraction of the full DP. The banded DP
          * uses the same recurrence and tie-breaking, so a contained optimum is
          * bit-identical to the full DP. */
         if (full_cells > 5000) {
             long d0 = 0;
-            if (anchor_diagonal(q, n, t, m, alpha, &d0)) {
+            size_t anchor_best = 0, anchor_second = 0;
+            if (anchor_diagonal(q, n, t, m, alpha, &d0, &anchor_best, &anchor_second)) {
                 long margin = (long)(n / 5);
                 if (margin < 32) margin = 32;
                 if (margin > 512) margin = 512;
@@ -421,9 +558,30 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
                 int spans_ends = dmin <= 0 && dmax >= (long)n - (long)m
                                  && dmin <= (long)n - (long)m && dmax >= 0;
                 double band_cells = (double)(n + 1) * (double)(dmax - dmin + 1);
-                if ((mode == SLUSH_ALIGN_LOCAL || spans_ends)
+                /* Accept the banded result only when (a) the anchor
+                 * diagonal is uniquely dominant — at least half the
+                 * shorter sequence's windows and at least twice the
+                 * runner-up, as true for near-exact alignments and
+                 * false for repetitive/duplicated ambiguity where the
+                 * banded optimum can sit on the wrong diagonal region
+                 * entirely (equivalence fuzz test) — and
+                 * (b) the path stays off the band edge (possible
+                 * excursion outside). Otherwise exact DP decides.
+                 * The over-budget local slice path below remains
+                 * heuristic by necessity. */
+                size_t kk = alpha == SLUSH_ALPHA_NUCLEOTIDE ? 12 : 5;
+                size_t shorter = n < m ? n : m;
+                size_t minwin = shorter >= kk ? shorter - kk + 1 : 0;
+                /* Uniquely dominant: >=50% of the shorter sequence's
+                 * windows and >=2x the runner-up diagonal (rejects
+                 * duplicated-region ambiguity). */
+                int dominant = minwin > 0 && anchor_best * 2 >= minwin
+                            && anchor_best >= 2 * anchor_second;
+                int edge_touch = 0;
+                if (dominant && (mode == SLUSH_ALIGN_LOCAL || spans_ends)
                     && band_cells * 2 < full_cells
-                    && align_banded(q, n, t, m, alpha, mode, dmin, dmax, out))
+                    && align_banded(q, n, t, m, alpha, mode, dmin, dmax, out, &edge_touch)
+                    && !edge_touch)
                     return 1;
             }
         }
@@ -438,11 +596,11 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
         long dend = (long)n - (long)m;
         long dmin = (dend < 0 ? dend : 0) - margin;
         long dmax = (dend > 0 ? dend : 0) + margin;
-        return align_banded(q, n, t, m, alpha, mode, dmin, dmax, out);
+        return align_banded(q, n, t, m, alpha, mode, dmin, dmax, out, NULL);
     }
     /* Over-budget local: anchor-sliced band. */
     long d0 = 0;
-    if (!anchor_diagonal(q, n, t, m, alpha, &d0)) return 0;
+    if (!anchor_diagonal(q, n, t, m, alpha, &d0, NULL, NULL)) return 0;
     const long margin = 512;
     long il = d0 - margin;
     long ih = d0 + (long)m + margin;
@@ -458,7 +616,7 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     size_t i_lo = (size_t)il, i_hi = (size_t)ih, j_lo = (size_t)jl, j_hi = (size_t)jh;
     long d0_slice = d0 - ((long)i_lo - (long)j_lo);
     if (!align_banded(q + i_lo, i_hi - i_lo, t + j_lo, j_hi - j_lo, alpha, mode,
-                      d0_slice - margin, d0_slice + margin, out)) return 0;
+                      d0_slice - margin, d0_slice + margin, out, NULL)) return 0;
     out->qstart += i_lo;
     out->qend += i_lo;
     out->sstart += j_lo;
