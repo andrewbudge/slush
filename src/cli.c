@@ -68,6 +68,8 @@ static void usage_compare(FILE *out) {
         "  --perf-stats          print performance statistics to stderr\n"
         "  --topk N              report at most N hits per query (default: all)\n"
         "  --frag-occ-gate F     fragment occurrence frequency gate (0.0–1.0)\n"
+        "  --threads N           worker threads (default: min(cpus,8); --threads\n"
+        "                        overrides SLUSH_THREADS)\n"
         "  -h, --help            show this help\n",
         out);
 }
@@ -84,6 +86,8 @@ static void usage_search(FILE *out) {
         "  --refs FASTA          reference sequences (auto-detected from .seqs/.seqpt)\n"
         "  --min-pident F        minimum percent identity for alignment (0.0–100.0)\n"
         "  --frag-occ-gate F     fragment occurrence frequency gate (0.0–1.0)\n"
+        "  --threads N           worker threads (default: min(cpus,8); --threads\n"
+        "                        overrides SLUSH_THREADS)\n"
         "  -h, --help            show this help\n",
         out);
 }
@@ -135,6 +139,7 @@ static const ko_longopt_t compare_opts[] = {
     {"perf-stats", ko_no_argument, 'p'},
     {"topk", ko_required_argument, 'K'},
     {"frag-occ-gate", ko_required_argument, 'g'},
+    {"threads", ko_required_argument, 't'},
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
 };
@@ -148,6 +153,7 @@ static const ko_longopt_t search_opts[] = {
     {"refs", ko_required_argument, 'r'},
     {"min-pident", ko_required_argument, 'd'},
     {"frag-occ-gate", ko_required_argument, 'g'},
+    {"threads", ko_required_argument, 't'},
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
 };
@@ -197,12 +203,12 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
             break;
         case SLUSH_CMD_SEARCH:
             long_opts = search_opts;
-            short_opts = "H:s:m:pK:r:d:g:h";
+            short_opts = "H:s:m:pK:r:d:g:t:h";
             n_positionals = 3; /* QUERIES INDEX [OUTPUT] */
             break;
         case SLUSH_CMD_COMPARE:
             long_opts = compare_opts;
-            short_opts = "H:s:m:pK:g:h";
+            short_opts = "H:s:m:pK:g:t:h";
             n_positionals = 3; /* QUERIES INDEX [OUTPUT] */
             break;
         case SLUSH_CMD_INFO:
@@ -247,6 +253,10 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
             case 'd': cfg->min_pident = parse_double("min-pident", s.arg); break;
             case 'g': cfg->frag_occ_gate = parse_double("frag-occ-gate", s.arg); break;
             case 'p': cfg->perf_stats = 1; break;
+            case 't':
+                cfg->threads = (int)parse_uint("threads", s.arg);
+                if (cfg->threads < 1) slush_die("--threads must be >= 1");
+                break;
             case 'h': usage(stdout); return 1;
             case '?':
                 usage(stderr);
