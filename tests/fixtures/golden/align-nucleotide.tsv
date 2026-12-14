@@ -1,0 +1,5 @@
+status	query_id	hit_id	hit_accession	bin_distance	sketch_score	query_len	ref_len	pident	aln_len	qcov	tcov	qstart	qend	sstart	send	aln_score
+A	ntrev	ntA	ACC_N1	0	100	75	75	97.37	76	100.00	100.00	1	75	1	75	138
+A	ntrev	ntB	ACC_N2	0	100	75	75	97.37	76	100.00	100.00	1	75	1	75	138
+A	ntmut	ntA	ACC_N1	84	67	75	75	98.67	75	100.00	100.00	1	75	1	75	145
+A	ntmut	ntB	ACC_N2	84	67	75	75	98.67	75	100.00	100.00	1	75	1	75	145

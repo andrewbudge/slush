@@ -1,0 +1,14 @@
+index:	tests/fixtures/small.slsh
+format:	v15
+refs:	3
+file_size:	50504
+kmer:	6
+alphabet:	protein
+canonical:	false
+bins:	128 (64 bytes/ref)
+bands:	16x8
+fragment_bands:	25x5
+bucket_bits:	12
+bucket_slots_per_table:	4097
+hot_stride:	68
+sequences:	EXTERNAL via seqpt (tests/fixtures/small.slsh.seqpt); not bundled

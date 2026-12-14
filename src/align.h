@@ -1,0 +1,31 @@
+#ifndef SLUSH_ALIGN_H
+#define SLUSH_ALIGN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "config.h"
+
+typedef enum { SLUSH_ALIGN_GLOBAL = 0, SLUSH_ALIGN_LOCAL } SlushAlignMode;
+
+typedef struct {
+    int32_t score;
+    size_t matches, aln_len, q_aligned, t_aligned;
+    size_t qstart, qend, sstart, send; /* 1-based inclusive */
+} SlushAlignment;
+
+/* 1 on success, 0 for empty inputs or an over-budget/skipped alignment. */
+int slush_align(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
+                SlushAlphabet alphabet, SlushAlignMode mode, SlushAlignment *out);
+
+/* Sum of diagonal scores for an identical sequence (trivial C-hit evidence). */
+int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet);
+
+/* Free the calling thread's reusable DP scratch buffers. */
+void slush_align_thread_cleanup(void);
+
+double slush_aln_pident(const SlushAlignment *a);
+double slush_aln_qcov(const SlushAlignment *a, size_t qlen);
+double slush_aln_tcov(const SlushAlignment *a, size_t tlen);
+
+#endif /* SLUSH_ALIGN_H */

@@ -1,0 +1,5 @@
+status	query_id	hit_id	hit_accession	bin_distance	sketch_score	query_len	ref_len	pident	aln_len	qcov	tcov	qstart	qend	sstart	send	aln_score
+C	qexact	refA	ACC_A	0	100	130	130	100.00	130	100.00	100.00	1	130	1	130	650
+A	qsub1	refA	ACC_A	14	89	130	130	99.23	130	100.00	100.00	1	130	1	130	642
+U	qshuffle			0	0	130	0	0.00	0	0.00	0.00	0	0	0	0	0
+U	qshort			0	0	6	0	0.00	0	0.00	0.00	0	0	0	0	0

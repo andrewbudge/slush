@@ -1,0 +1,7 @@
+*.o
+/slush
+/tests/test_smoke
+/tests/test_sketch
+/tests/test_index
+/dev/
+/plan-snapshot/

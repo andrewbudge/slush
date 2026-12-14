@@ -1,0 +1,64 @@
+CC      ?= cc
+CFLAGS  ?= -O3 -g -std=c11 -Wall -Wextra -Wpedantic -D_GNU_SOURCE
+CPPFLAGS += -Isrc -Ideps
+LDLIBS  += -pthread
+LDLIBS  += -lz
+
+ZSTD_CFLAGS := $(shell pkg-config --cflags libzstd 2>/dev/null)
+ZSTD_LIBS   := $(shell pkg-config --libs libzstd 2>/dev/null)
+CPPFLAGS    += $(ZSTD_CFLAGS)
+LDLIBS      += $(ZSTD_LIBS)
+
+# SIMD alignment: ksw2 (minimap2's SSE2 kernel) is the default backend.
+# Scalar DP handles local mode, nucleotide, and over-budget cases.
+KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c
+KSW2_OBJS = $(KSW2_SRCS:.c=.o)
+
+CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c
+DEPS_SRCS = deps/xxhash.c deps/cJSON.c
+CORE_OBJS = $(CORE_SRCS:.c=.o)
+DEPS_OBJS = $(DEPS_SRCS:.c=.o)
+TEST_GOLDEN = tests/test_golden.o
+TEST_BINS = tests/test_smoke tests/test_sketch tests/test_index
+
+.PHONY: all check check-bio check-mem update-golden clean
+all: slush
+
+slush: src/main.o $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_smoke: tests/test_smoke.o $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_sketch: tests/test_sketch.o $(TEST_GOLDEN) $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_index: tests/test_index.o $(TEST_GOLDEN) $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+%.o: %.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+check: slush $(TEST_BINS)
+	./tests/test_smoke
+	./tests/test_sketch
+	./tests/test_index
+	./tests/ab/index.sh
+	./tests/ab/search.sh
+
+update-golden: slush
+	./tests/ab/update-golden.sh
+
+check-bio: slush
+	./tests/bio/ab.sh
+
+check-mem: slush $(TEST_BINS)
+	./tools/memcheck.sh ./tests/test_smoke
+	./tools/memcheck.sh ./tests/test_sketch
+	./tools/memcheck.sh ./tests/test_index
+	./tools/memcheck.sh ./slush compare --header-format pipe tests/fixtures/queries.faa tests/fixtures/small.slsh /dev/null
+	./tools/memcheck.sh ./slush search --header-format pipe --refs tests/fixtures/refs.faa tests/fixtures/align-queries.faa tests/fixtures/small.slsh /dev/null
+	./tools/memcheck.sh ./slush index --header-format pipe --bucket-bits 12 tests/fixtures/refs.faa /tmp/opencode/slush-memcheck.slsh
+
+clean:
+	rm -f slush $(TEST_BINS) $(CORE_OBJS) $(DEPS_OBJS) $(KSW2_OBJS) $(TEST_GOLDEN) src/main.o $(TEST_BINS:=.o)

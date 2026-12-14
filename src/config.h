@@ -1,0 +1,52 @@
+#ifndef SLUSH_CONFIG_H
+#define SLUSH_CONFIG_H
+
+/* One resolved configuration struct is produced by cli.c and passed to every
+ * core module. Flag spelling/order lives only in cli.c, so the planned flag
+ * redesign touches no kernel code. */
+
+typedef enum {
+    SLUSH_CMD_NONE = 0,
+    SLUSH_CMD_INDEX,
+    SLUSH_CMD_INFO,
+    SLUSH_CMD_COMPARE,
+    SLUSH_CMD_SEARCH
+} SlushCommand;
+
+typedef enum {
+    SLUSH_HEADER_TOKEN = 0,
+    SLUSH_HEADER_PIPE
+} SlushHeaderFormat;
+
+typedef enum {
+    SLUSH_ALPHA_PROTEIN = 0,
+    SLUSH_ALPHA_NUCLEOTIDE
+} SlushAlphabet;
+
+typedef struct {
+    SlushCommand cmd;
+    const char *input;    /* index: input FASTA; compare/search: query file */
+    const char *output;   /* index: output .slsh; compare/search: output TSV (NULL = stdout) */
+    const char *index;    /* info/search/compare: the .slsh index */
+    const char *refs;     /* search: external reference FASTA (optional, prefers .seqs/.seqpt) */
+    const char *profile;  /* index: amino-acid profile name */
+    SlushHeaderFormat header_format;
+    SlushAlphabet alphabet;
+    unsigned min_len;
+    unsigned long limit;
+    unsigned shards;
+    int kmer;          /* -1 = use profile default */
+    int bins;          /* -1 = use profile default */
+    int bucket_bits;   /* -1 = use profile default */
+    int canonical;
+    int bundle_sequences;
+    unsigned sketch_score;
+    int topk;
+    double min_pident;
+    double frag_occ_gate;
+    int perf_stats;
+} SlushConfig;
+
+void slush_config_defaults(SlushConfig *cfg);
+
+#endif /* SLUSH_CONFIG_H */

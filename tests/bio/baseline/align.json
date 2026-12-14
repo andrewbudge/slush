@@ -1,0 +1,26 @@
+{
+  "U": {
+    "n": 567,
+    "hits": 0,
+    "genome_correct": 0,
+    "locus_correct": 0,
+    "pid_sum": 0.0,
+    "pid_n": 0,
+    "hit_rate": 0.0,
+    "genome_precision": null,
+    "locus_precision": null,
+    "mean_pident": null
+  },
+  "F": {
+    "n": 69,
+    "hits": 69,
+    "genome_correct": 66,
+    "locus_correct": 66,
+    "pid_sum": 6775.039999999999,
+    "pid_n": 69,
+    "hit_rate": 1.0,
+    "genome_precision": 0.9565,
+    "locus_precision": 0.9565,
+    "mean_pident": 98.19
+  }
+}

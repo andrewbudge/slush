@@ -1,0 +1,4 @@
+status	query_id	hit_id	hit_accession	bin_distance	sketch_score	query_len	ref_len
+C	ntqexact	ntA	ACC_N1	0	100	75	75
+N	ntqrc	ntA	ACC_N1	0	100	75	75
+N	ntqmut	ntA	ACC_N1	84	67	75	75

@@ -1,0 +1,14 @@
+index:	tests/fixtures/nt.slsh
+format:	v15
+refs:	2
+file_size:	50880
+kmer:	12
+alphabet:	nucleotide
+canonical:	true
+bins:	256 (128 bytes/ref)
+bands:	32x8
+fragment_bands:	51x5
+bucket_bits:	12
+bucket_slots_per_table:	4097
+hot_stride:	132
+sequences:	EXTERNAL via seqpt (tests/fixtures/nt.slsh.seqpt); not bundled
