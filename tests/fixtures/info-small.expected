@@ -1,14 +1,13 @@
 index:	tests/fixtures/small.slsh
-format:	v16
+format:	v17
 refs:	3
-file_size:	33516
-kmer:	6
+file_size:	35244
+kmer:	4
 alphabet:	protein
 canonical:	false
-bins:	128 (64 bytes/ref)
-bands:	16x8
-fragment_bands:	25x5
+bins:	256 (256 bytes/ref)
+bands:	64x4
 bucket_bits:	12
 bucket_slots_per_table:	4097
-hot_stride:	68
+hot_stride:	260
 sequences:	ABSENT (hash + metadata only)

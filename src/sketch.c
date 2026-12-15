@@ -95,8 +95,8 @@ static int valid_bins(int bins) {
 }
 
 void slush_sp_protein_default(SlushSketchParams *p) {
-    p->k = 6;
-    p->bins = 128;
+    p->k = 4;
+    p->bins = 256;
     p->alphabet = SLUSH_ALPHA_PROTEIN;
     p->canonical = 0;
 }
@@ -111,10 +111,9 @@ int slush_sp_new(SlushSketchParams *p, int k, int bins, SlushAlphabet alpha, int
     return 0;
 }
 
-size_t slush_sketch_bytes(const SlushSketchParams *p) { return (size_t)p->bins / 2; }
+size_t slush_sketch_bytes(const SlushSketchParams *p) { return (size_t)p->bins; }
 size_t slush_occ_words(const SlushSketchParams *p) { return (size_t)p->bins / 64; }
-size_t slush_tier_bands(const SlushSketchParams *p) { return (size_t)p->bins / 8; }
-size_t slush_frag_bands(const SlushSketchParams *p) { return (size_t)p->bins / 5; }
+size_t slush_tier_bands(const SlushSketchParams *p) { return (size_t)p->bins / 4; }
 
 uint8_t *slush_normalize(const uint8_t *seq, size_t len, const SlushSketchParams *p,
                          size_t *out_len, size_t *err_pos) {
@@ -243,18 +242,29 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     for (size_t i = 0; i < bins; i++) mins[i] = UINT64_MAX;
 
     if (len >= k) {
+        /* Windows containing ambiguous residues (nt: non-ACGT; prot: '*'
+         * or 'X') are skipped rather than hashed: an ambiguous k-mer can
+         * never match a reference k-mer, and letting it win a bin only
+         * pollutes the sketch (same policy as .slshdb seeds). */
         uint64_t h = 0, hr = 0;
-        for (unsigned j = 0; j < k; j++) {
-            h = rol64(h, 1) ^ SLUSH_SEEDS[norm[j]];
-            if (p->canonical) hr ^= rol64(SLUSH_SEEDS[complement_byte(norm[j])], j);
-        }
-        for (size_t w = 0; w <= len - k; w++) {
-            if (w > 0) {
-                h = rol64(h, 1) ^ rol64(SLUSH_SEEDS[norm[w - 1]], k)
-                    ^ SLUSH_SEEDS[norm[w + k - 1]];
+        size_t run = 0;
+        for (size_t i = 0; i < len; i++) {
+            uint8_t b = norm[i];
+            int valid = (p->alphabet == SLUSH_ALPHA_NUCLEOTIDE)
+                ? (b == 'A' || b == 'C' || b == 'G' || b == 'T')
+                : (b >= 'A' && b <= 'Z' && b != 'X');
+            if (!valid) { run = 0; h = 0; hr = 0; continue; }
+            if (run < k) {
+                h = rol64(h, 1) ^ SLUSH_SEEDS[b];
+                if (p->canonical)
+                    hr ^= rol64(SLUSH_SEEDS[complement_byte(b)], (unsigned)run);
+                if (++run < k) continue;
+            } else {
+                uint8_t outb = norm[i - k];
+                h = rol64(h, 1) ^ rol64(SLUSH_SEEDS[outb], k) ^ SLUSH_SEEDS[b];
                 if (p->canonical) {
-                    hr = ror64(hr ^ SLUSH_SEEDS[complement_byte(norm[w - 1])], 1)
-                         ^ rol64(SLUSH_SEEDS[complement_byte(norm[w + k - 1])], k - 1);
+                    hr = ror64(hr ^ SLUSH_SEEDS[complement_byte(outb)], 1)
+                         ^ rol64(SLUSH_SEEDS[complement_byte(b)], k - 1);
                 }
             }
             uint64_t wh = p->canonical ? mix(h < hr ? h : hr) : h;
@@ -278,7 +288,7 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
         }
     }
     memset(out, 0, slush_sketch_bytes(p));
-    for (size_t i = 0; i < bins; i++) out[i / 2] |= (uint8_t)((mins[i] & 0xF) << (4 * (i % 2)));
+    for (size_t i = 0; i < bins; i++) out[i] = (uint8_t)(mins[i] & 0xFF);
     if (occ) memcpy(occ, occupancy, slush_occ_words(p) * sizeof(uint64_t));
 }
 
@@ -293,20 +303,23 @@ static uint32_t rd32le(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
+/* Count equal bytes (one per bin) between two sketches. SWAR zero-byte
+ * counting over 64-bit words; sketches are bins bytes (<= 4096). Exact
+ * per-byte detection: a byte is nonzero iff its high bit is set or its
+ * low 7 bits are, i.e. ((x & 0x7F..) + 0x7F..) carries into the high bit
+ * (per-byte sums stay < 0x100, so no cross-byte carry). */
 uint32_t slush_matching_bins(const uint8_t *a, const uint8_t *b, size_t bytes) {
-    size_t n = bytes;
-    size_t full = n / 8 * 8;
     uint32_t m = 0;
-    for (size_t i = 0; i < full; i += 8) {
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
         uint64_t x = rd64le(a + i) ^ rd64le(b + i);
-        uint64_t t = (x | (x >> 1) | (x >> 2) | (x >> 3)) & 0x1111111111111111ULL;
-        m += 16 - (uint32_t)__builtin_popcountll(t);
+        uint64_t nonzero = (x & 0x8080808080808080ULL)
+            | (((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL)
+               & 0x8080808080808080ULL);
+        m += (uint32_t)(8 - __builtin_popcountll(nonzero));
     }
-    for (size_t i = full; i < n; i++) {
-        uint8_t x = a[i] ^ b[i];
-        if ((x & 0x0F) == 0) m++;
-        if ((x & 0xF0) == 0) m++;
-    }
+    for (; i < bytes; i++)
+        if (a[i] == b[i]) m++;
     return m;
 }
 
@@ -316,29 +329,13 @@ uint32_t slush_sketch_score(uint32_t bin_distance, int bins) {
     return ((nb - d) * 100 + nb / 2) / nb;
 }
 
-static uint8_t nibble(const uint8_t *sk, size_t i) {
-    return (uint8_t)((sk[i / 2] >> (4 * (i % 2))) & 0xF);
-}
-
-static uint32_t packed_band_key(const uint8_t *sk, size_t band, size_t width) {
-    uint64_t m = 0;
-    for (size_t i = 0; i < width; i++) m = (m << 4) | nibble(sk, band * width + i);
-    return (uint32_t)mix(m ^ ((uint64_t)band * 0x9E3779B97F4A7C15ULL));
-}
-
+/* Band keys: 4 consecutive bins (one byte each) = 32-bit key, mixed with
+ * the band index so bands do not cross-match. Requiring only 4 surviving
+ * bins (vs 8 nibbles in v16) is the near-exact tolerance fix: a band now
+ * survives with probability p^4 rather than p^8 under substitution. */
 size_t slush_band_keys(const uint8_t *sk, const SlushSketchParams *p, uint32_t *out) {
-    if (p->bins == 128) {
-        for (size_t j = 0; j < 16; j++)
-            out[j] = rd32le(sk + j * 4) ^ ((uint32_t)j * 0x9E3779B1u);
-        return 16;
-    }
     size_t bands = slush_tier_bands(p);
-    for (size_t j = 0; j < bands; j++) out[j] = packed_band_key(sk, j, 8);
-    return bands;
-}
-
-size_t slush_frag_keys(const uint8_t *sk, const SlushSketchParams *p, uint32_t *out) {
-    size_t bands = slush_frag_bands(p);
-    for (size_t j = 0; j < bands; j++) out[j] = packed_band_key(sk, j, 5);
+    for (size_t j = 0; j < bands; j++)
+        out[j] = rd32le(sk + j * 4) ^ ((uint32_t)j * 0x9E3779B1u);
     return bands;
 }

@@ -1,7 +1,7 @@
 status	query_id	hit_id	hit_accession	bin_distance	sketch_score	query_len	ref_len
 C	qexact	refA	ACC_A	0	100	130	130
-N	qsub1	refA	ACC_A	14	89	130	130
-N	qsub1	refB	ACC_B	14	89	130	130
-N	qsub1	refC	ACC_C	14	89	130	130
+N	qsub1	refA	ACC_A	17	93	130	130
+N	qsub1	refB	ACC_B	17	93	130	130
+N	qsub1	refC	ACC_C	17	93	130	130
 U	qshuffle			0	0	130	0
 U	qshort			0	0	6	0

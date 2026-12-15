@@ -1,4 +1,4 @@
-/* v15 index writer (non-sharded). */
+/* v17 index writer (non-sharded). */
 #include "build.h"
 
 #include "index.h"
@@ -18,7 +18,7 @@
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
-#define PLSH_VERSION 16u
+#define PLSH_VERSION 17u
 
 typedef struct {
     char *id, *accession, *organism;
@@ -283,7 +283,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->output == NULL) slush_die("index requires -i and -x");
     SlushIndexParams params;
     if (strcmp(cfg->profile, "nucleotide") == 0) {
-        params.sketch.k = 12;
+        params.sketch.k = 8;
         params.sketch.bins = 256;
         params.sketch.alphabet = SLUSH_ALPHA_NUCLEOTIDE;
         params.sketch.canonical = 1;
@@ -304,7 +304,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     if (params.bucket_bits < 1 || params.bucket_bits > 28) slush_die("invalid bucket bits");
     if (cfg->shards > 1)
         slush_warn("--shards is not implemented in the C writer; using a single pass");
-    uint32_t version = PLSH_VERSION; /* v16: compare-only, no fragment tier */
+    uint32_t version = PLSH_VERSION; /* v17: compare-only, no fragment tier */
 
     size_t floorlen = params.sketch.k > 6 ? (size_t)params.sketch.k : 6;
     size_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
@@ -367,8 +367,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
      * explicit --bucket-bits always wins (goldens pin 12). */
     if (cfg->bucket_bits < 0) {
         size_t tb = slush_tier_bands(&params.sketch);
-        size_t fb = slush_frag_bands(&params.sketch);
-        uint64_t entries = (uint64_t)n * (fb > tb ? fb : tb);
+        uint64_t entries = (uint64_t)n * tb;
         unsigned bits = 12;
         while (bits < 24 && (((uint64_t)1 << bits) * 4) < entries) bits++;
         params.bucket_bits = bits;
@@ -379,7 +378,6 @@ int slush_cmd_index(const SlushConfig *cfg) {
     if (f == NULL) slush_die("cannot create %s", cfg->output);
 
     size_t tier_bands = slush_tier_bands(&params.sketch);
-    size_t frag_bands = slush_frag_bands(&params.sketch);
     size_t stride = slush_sketch_bytes(&params.sketch) + 4;
     put32(f, 0x48534C50u); /* "PLSH" little-endian */
     put32(f, version);
@@ -387,7 +385,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     put32(f, (uint32_t)stride);
     put32(f, params.bucket_bits);
     put64(f, n * 12);
-    put64(f, 0); /* frag_len: no fragment tier in v16 */
+    put64(f, 0); /* frag_len: reserved, no fragment tier */
     put32(f, (uint32_t)params.sketch.k);
     put32(f, (uint32_t)params.sketch.bins);
     put32(f, (uint32_t)params.sketch.alphabet);
@@ -398,21 +396,17 @@ int slush_cmd_index(const SlushConfig *cfg) {
         put32(f, hits[i].len);
     }
     Post32 *band = xmalloc((n * tier_bands != 0 ? n * tier_bands : 1) * sizeof(Post32));
-    Post32 *frag = xmalloc((n * frag_bands != 0 ? n * frag_bands : 1) * sizeof(Post32));
     Post64 *exact = xmalloc((n ? n : 1) * sizeof(Post64));
-    size_t nb = 0, nf = 0;
+    size_t nb = 0;
     uint32_t *offs = xmalloc((n + 1) * sizeof(uint32_t));
     offs[0] = 0;
     FILE *cold = tmpfile();
     if (cold == NULL) slush_die("cannot create temp file");
     /* Build postings with per-hit scratch buffers. */
     uint32_t *bk = xmalloc((tier_bands ? tier_bands : 1) * sizeof(uint32_t));
-    uint32_t *fk = xmalloc((frag_bands ? frag_bands : 1) * sizeof(uint32_t));
     for (size_t i = 0; i < n; i++) {
         size_t nbk = slush_band_keys(hits[i].sketch, &params.sketch, bk);
-        size_t nfk = slush_frag_keys(hits[i].sketch, &params.sketch, fk);
         for (size_t j = 0; j < nbk; j++) { band[nb].key = bk[j]; band[nb].rid = (uint32_t)i; nb++; }
-        (void)nfk; /* no fragment postings in v16 */
         exact[i].key = hits[i].exact_key;
         exact[i].rid = (uint32_t)i;
         postcard_str(cold, hits[i].id);
@@ -423,18 +417,15 @@ int slush_cmd_index(const SlushConfig *cfg) {
         offs[i + 1] = (uint32_t)next;
     }
     XFREE(bk);
-    XFREE(fk);
     fwrite(offs, sizeof(uint32_t), n + 1, f);
     XFREE(offs);
 
     radix32(band, nb);
-    radix32(frag, nf);
     radix64(exact, n);
     put64(f, (uint64_t)nb * 8);
     for (size_t i = 0; i < nb; i++) { put32(f, band[i].key); put32(f, band[i].rid); }
     write_buckets32(f, band, nb, params.bucket_bits);
     XFREE(band);
-    XFREE(frag);
     for (size_t i = 0; i < n; i++) { put64(f, exact[i].key); put32(f, exact[i].rid); }
     write_buckets64(f, exact, n, params.bucket_bits);
     XFREE(exact);

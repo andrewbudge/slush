@@ -74,7 +74,7 @@ static void test_normalize(void) {
 static void test_protein_vectors(void) {
     SlushSketchParams p;
     slush_sp_protein_default(&p);
-    CHECK(p.k == 6 && p.bins == 128);
+    CHECK(p.k == 4 && p.bins == 256);
 
     uint8_t norm[4096], sk[4096];
     uint64_t occ[64];
@@ -86,11 +86,8 @@ static void test_protein_vectors(void) {
 
     uint32_t keys[256];
     size_t nb = slush_band_keys(sk, &p, keys);
-    CHECK(nb == 16);
+    CHECK(nb == 64);
     check_u32_list(field(golden_text(), "protein.band_keys"), keys, nb, "protein.band_keys");
-    nb = slush_frag_keys(sk, &p, keys);
-    CHECK(nb == 25);
-    check_u32_list(field(golden_text(), "protein.frag_keys"), keys, nb, "protein.frag_keys");
 
     uint8_t var[4096], vsk[4096];
     size_t vlen = unhex(field(golden_text(), "protein.variant.norm"), var, sizeof(var));
@@ -104,7 +101,7 @@ static void test_protein_vectors(void) {
 
 static void test_nucleotide_vectors(void) {
     SlushSketchParams p;
-    CHECK(slush_sp_new(&p, 12, 256, SLUSH_ALPHA_NUCLEOTIDE, 1) == 0);
+    CHECK(slush_sp_new(&p, 8, 256, SLUSH_ALPHA_NUCLEOTIDE, 1) == 0);
     uint8_t norm[4096], sk[4096], rc[4096], rsk[4096];
     size_t nlen = unhex(field(golden_text(), "nucleotide.norm"), norm, sizeof(norm));
     CHECK(nlen == 47);

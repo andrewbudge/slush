@@ -17,7 +17,7 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->bins = -1;
     cfg->bucket_bits = -1;
     cfg->canonical = 0;
-    cfg->sketch_score = 61;
+    cfg->sketch_score = 25; /* 8-bit bins: random ~0.4%; species-level hits >= ~30 */
     cfg->topk = 1;
     cfg->min_pident = 90.0;
     cfg->frag_occ_gate = 0.3;

@@ -97,9 +97,9 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
     /* Phase 1: resolve every bucket range and prefetch all postings
      * starts up front — the previous one-entry-ahead prefetch never
      * overlapped the ~100 ns random-access latency (cachegrind: 90% of
-     * D1 misses in prange/pkey over the mmap'd tables). nkeys <= 820
-     * (fragment bands at bins=4096). */
-    size_t los[820], his[820];
+     * D1 misses in prange/pkey over the mmap'd tables). nkeys <= 1024
+     * (v17 bands at bins=4096). */
+    size_t los[1024], his[1024];
     for (size_t j = 0; j < nkeys; j++) {
         slush_prange(table, keys[j], &los[j], &his[j]);
         if (his[j] > los[j])
@@ -231,11 +231,11 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
     }
 
     /* Per-query scratch on the stack (bins <= 4096 by construction):
-     * sketch <= 2048 B, occupancy <= 64 words, tier bands <= 512.
+     * sketch <= 4096 B, occupancy <= 64 words, tier bands <= 1024.
      * Avoids heap allocations per query. */
-    uint8_t sk[2048];
+    uint8_t sk[4096];
     uint64_t occ[64];
-    uint32_t bkeys[512];
+    uint32_t bkeys[1024];
     slush_sketch(norm, qlen, sp, sk, occ);
 
     size_t nb = slush_band_keys(sk, sp, bkeys);
@@ -380,7 +380,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     LOG("loading index %s", cfg->index);
     if (slush_index_load(&idx, cfg->index, err, sizeof(err)) != 0) slush_die("%s", err);
     const SlushSketchParams *sp = &idx.params.sketch;
-    LOG("index params: kmer=%d bucket_bits=%u bins=%d bands=%zux8 alphabet=%s canonical=%s",
+    LOG("index params: kmer=%d bucket_bits=%u bins=%d bands=%zux4 alphabet=%s canonical=%s",
         sp->k, idx.params.bucket_bits, sp->bins, slush_tier_bands(sp),
         sp->alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide",
         sp->canonical ? "true" : "false");

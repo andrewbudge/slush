@@ -13,7 +13,7 @@
 #include <zstd.h>
 
 #define PLSH_MAGIC "PLSH"
-#define PLSH_VERSION 16u
+#define PLSH_VERSION 17u
 #define PLSH_HEADER_LEN 56u
 #define MAX_BUCKET_BITS 28u
 
@@ -169,7 +169,7 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     if (advance(&cur, bands_len, idx->map_len, &start, idx, err, errsz, "band postings") != 0) return -1;
     if (advance(&cur, bucket_bytes, idx->map_len, &idx->band_buckets_off, idx, err, errsz,
                 "band bucket array") != 0) return -1;
-    /* v16 has no fragment tier: frag table stays empty. */
+    /* No fragment tier: frag table is not stored (header field reserved). */
     idx->frag_off = cur;
     idx->frag_buckets_off = cur;
     if (advance(&cur, exact_len, idx->map_len, &idx->exact_off, idx, err, errsz,

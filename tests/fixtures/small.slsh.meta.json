@@ -1,8 +1,8 @@
 {
-  "format_version": 16,
+  "format_version": 17,
   "tool": "slush",
   "tool_version": "0.1.0",
   "n_refs": 3,
-  "params": {"kmer": 6, "bins": 128, "bucket_bits": 12, "alphabet": "protein", "canonical": false},
+  "params": {"kmer": 4, "bins": 256, "bucket_bits": 12, "alphabet": "protein", "canonical": false},
   "components": {"index": "small.slsh", "seqpt": false, "seqs": false}
 }

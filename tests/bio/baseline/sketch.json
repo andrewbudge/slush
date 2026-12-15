@@ -1,6 +1,18 @@
 {
+  "N": {
+    "n": 320,
+    "hits": 320,
+    "genome_correct": 304,
+    "locus_correct": 304,
+    "pid_sum": 0.0,
+    "pid_n": 0,
+    "hit_rate": 1.0,
+    "genome_precision": 0.95,
+    "locus_precision": 0.95,
+    "mean_pident": null
+  },
   "U": {
-    "n": 627,
+    "n": 316,
     "hits": 0,
     "genome_correct": 0,
     "locus_correct": 0,
@@ -9,18 +21,6 @@
     "hit_rate": 0.0,
     "genome_precision": null,
     "locus_precision": null,
-    "mean_pident": null
-  },
-  "N": {
-    "n": 9,
-    "hits": 9,
-    "genome_correct": 9,
-    "locus_correct": 9,
-    "pid_sum": 0.0,
-    "pid_n": 0,
-    "hit_rate": 1.0,
-    "genome_precision": 1.0,
-    "locus_precision": 1.0,
     "mean_pident": null
   }
 }

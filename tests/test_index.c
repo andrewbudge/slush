@@ -1,4 +1,4 @@
-/* v15 loader validation and read-only postings checks. */
+/* v17 loader validation and read-only postings checks. */
 #include "test.h"
 #include "test_golden.h"
 
@@ -18,27 +18,27 @@ static void test_small_index(void) {
     if (slush_index_load(&idx, "tests/fixtures/small.slsh", err, sizeof(err)) != 0)
         slush_die("small fixture failed to load: %s", err);
     CHECK(idx.n_hits == 3);
-    CHECK(idx.params.sketch.k == 6 && idx.params.sketch.bins == 128);
+    CHECK(idx.params.sketch.k == 4 && idx.params.sketch.bins == 256);
     CHECK(idx.params.bucket_bits == 12);
-    CHECK(idx.stride == 68);
+    CHECK(idx.stride == 260);
 
-    uint8_t want[64];
+    uint8_t want[256];
     size_t n = unhex(field(golden_text(), "protein.sketch"), want, sizeof(want));
-    CHECK(n == 64);
+    CHECK(n == 256);
     const uint8_t *sk = slush_index_sketch(&idx, 0);
-    CHECK(sk != NULL && memcmp(sk, want, 64) == 0);
+    CHECK(sk != NULL && memcmp(sk, want, 256) == 0);
     uint32_t len = 0;
     CHECK(slush_index_ref_len(&idx, 0, &len) == 0 && len == 130);
     CHECK(slush_index_sketch(&idx, 3) == NULL);
 
-    uint32_t keys[16];
+    uint32_t keys[64];
     const char *hex = field(golden_text(), "protein.band_keys");
-    for (size_t j = 0; j < 16; j++, hex += 8) {
+    for (size_t j = 0; j < 64; j++, hex += 8) {
         keys[j] = 0;
         for (size_t h = 0; h < 8; h++) keys[j] = (keys[j] << 4) | (uint32_t)hexval(hex[h]);
     }
     size_t lo, hi;
-    for (size_t j = 0; j < 16; j++) {
+    for (size_t j = 0; j < 64; j++) {
         slush_prange(&idx.bands, keys[j], &lo, &hi);
         int have0 = 0, have1 = 0;
         for (size_t i = lo; i < hi; i++) {
@@ -74,10 +74,10 @@ static void test_nt_index(void) {
     if (slush_index_load(&idx, "tests/fixtures/nt.slsh", err, sizeof(err)) != 0)
         slush_die("nt fixture failed to load: %s", err);
     CHECK(idx.n_hits == 2);
-    CHECK(idx.params.sketch.k == 12 && idx.params.sketch.bins == 256);
+    CHECK(idx.params.sketch.k == 8 && idx.params.sketch.bins == 256);
     CHECK(idx.params.sketch.alphabet == SLUSH_ALPHA_NUCLEOTIDE);
     CHECK(idx.params.sketch.canonical == 1);
-    CHECK(idx.params.bucket_bits == 12 && idx.stride == 132);
+    CHECK(idx.params.bucket_bits == 12 && idx.stride == 260);
     slush_index_close(&idx);
 }
 
