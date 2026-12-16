@@ -283,6 +283,29 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     if (rc < -1) slush_warn("error reading %s", cfg->input);
 
     qsort(seeds, nseeds, sizeof(Seed), cmp_seed);
+    /* Drop stop-seeds: keys occurring more than 256 times contribute
+     * disproportionate hit-collection and chaining cost (repetitive
+     * sequence) while carrying little discriminative value — every
+     * query still has many other seeds. Measured max occurrence in
+     * normal databases is <= ~300 (one key at 60k refs); repeat-tract
+     * keys in pathological databases reach ~1000. */
+    {
+        const uint64_t maxocc = 256;
+        size_t out_i = 0, i = 0;
+        while (i < nseeds) {
+            size_t j = i + 1;
+            while (j < nseeds && seeds[j].key == seeds[i].key) j++;
+            if (j - i <= maxocc) {
+                memmove(seeds + out_i, seeds + i, (j - i) * sizeof(Seed));
+                out_i += j - i;
+            }
+            i = j;
+        }
+        if (out_i != nseeds)
+            LOG("createdb: dropped %zu stop-seeds (occ > %llu)", nseeds - out_i,
+                (unsigned long long)maxocc);
+        nseeds = out_i;
+    }
     /* Adaptive bucket count (~4 seeds/bucket, clamped 12..24), stored
      * in the header so older .slshdb files remain readable. */
     unsigned db_bits = 12;
@@ -535,8 +558,16 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                     run_start = i;
                 }
                 int32_t best = 1, best_prev = -1;
+                int64_t best_dk = INT64_MAX; /* tie-break: prefer diagonal-consistent predecessor */
                 int64_t ki = hit_key(&w->hits[i], pass);
+                int scanned = 0;
                 for (int64_t j = (int64_t)i - 1; j >= (int64_t)run_start; j--) {
+                    /* Bound the predecessor scan: repetitive hits form a
+                     * dense (qpos x tpos) grid and an unbounded scan is
+                     * quadratic in hits per rid (measured >300 s on a
+                     * poly-A query vs 0.35 s bounded). 256 back is far
+                     * beyond the true predecessor in non-repetitive data. */
+                    if (++scanned > 256) break;
                     int64_t dq = (int64_t)w->hits[i].qpos - w->hits[j].qpos;
                     if (dq > dq_max) break;
                     int64_t dk = ki - (int64_t)hit_key(&w->hits[j], pass);
@@ -545,7 +576,9 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                      * occasionally (dk << dq); mirror-image false chains
                      * from the wrong-strand pass drift at dk = 2*dq. */
                     if (dk > dk_max || dk > dq + 8) continue;
-                    if (dp[j] + 1 > best) { best = dp[j] + 1; best_prev = (int32_t)j; }
+                    if (dp[j] + 1 > best || (dp[j] + 1 == best && dk < best_dk)) {
+                        best = dp[j] + 1; best_prev = (int32_t)j; best_dk = dk;
+                    }
                 }
                 dp[i] = best;
                 prev[i] = best_prev;
