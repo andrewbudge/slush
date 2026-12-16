@@ -1,4 +1,5 @@
 *.o
+*.d
 /slush
 /tests/test_smoke
 /tests/test_sketch
