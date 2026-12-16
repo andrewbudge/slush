@@ -590,16 +590,29 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
     size_t min_hits = qlen >= (size_t)(4 * db->p.k) ? 2 : 1;
     DbHit *passing = xmalloc((topk ? topk : 1) * sizeof(DbHit));
     size_t n_pass = 0, n_cand = 0;
-    for (size_t g = 0; g < ngroups && n_cand < topk; g++) {
+    /* Orientation handling: each rid yields up to two groups (forward
+     * and anti-diagonal). A rid is only done once an orientation
+     * produces a passing hit — a failed forward chain (spurious hits
+     * on a revcomp query can out-chain the true anti-diagonal chain
+     * at high seed density) must not block the anti-diagonal group
+     * for the same rid. The candidate budget counts distinct rids
+     * started, not orientations attempted. */
+    uint32_t *started = xmalloc((topk ? topk : 1) * sizeof(uint32_t));
+    size_t n_started = 0;
+    for (size_t g = 0; g < ngroups; g++) {
         if (w->groups[g].hits < min_hits) break;
         uint32_t rid = w->groups[g].rid;
-        /* Groups are per-diagonal and sorted by hits desc: skip a
-         * rid whose best diagonal was already considered. */
-        int already = 0;
-        for (size_t z = 0; z < g; z++)
-            if (w->groups[z].rid == rid) { already = 1; break; }
-        if (already) continue;
-        n_cand++;
+        int passed_rid = 0;
+        for (size_t z = 0; z < n_pass; z++)
+            if (passing[z].rid == rid) { passed_rid = 1; break; }
+        if (passed_rid) continue;
+        int seen_rid = 0;
+        for (size_t z = 0; z < n_started; z++)
+            if (started[z] == rid) { seen_rid = 1; break; }
+        if (!seen_rid) {
+            if (n_started >= topk) continue;
+            started[n_started++] = rid;
+        }
         const RefMeta *m = (const RefMeta *)(db->map + db->meta_off + (size_t)rid * sizeof(RefMeta));
         const uint8_t *rseq = db->map + db->seqs_off + m->seq_off;
         size_t rlen = m->seq_len;
@@ -704,6 +717,8 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         passing[n_pass].rlen = rlen;
         n_pass++;
     }
+    n_cand = n_started;
+    XFREE(started);
     w->cand_sum += n_cand;
     qsort(passing, n_pass, sizeof(DbHit), cmp_dbhit);
     for (size_t i = 0; i < n_pass; i++) {
