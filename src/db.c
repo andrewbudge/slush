@@ -142,24 +142,33 @@ static size_t minimizers(const uint8_t *seq, size_t len, const DbParams *p,
     uint32_t *poss = xmalloc(nh * sizeof(uint32_t));
     size_t nout = 0;
     size_t w = (size_t)p->w;
-    int64_t last_pos = -1;
+    /* Sliding-window minimum in O(nh) via a monotone deque (was an
+     * O(nh*w) rescan per window). Semantics identical to the rescan:
+     * leftmost minimum wins ties (back-pops use strict >), windows
+     * with only invalid (UINT64_MAX) hashes emit nothing, and each
+     * distinct minimizer position is emitted once in order. Invalid
+     * hashes participate as ordinary MAX values in the deque. */
+    size_t *dq = xmalloc(nh * sizeof(size_t));
+    size_t head = 0, tail = 0, next_add = 0;
     for (size_t s = 0; s < nh; s++) {
         size_t end = s + w < nh ? s + w : nh;
-        size_t best = SIZE_MAX;
-        uint64_t best_h = UINT64_MAX;
-        for (size_t j = s; j < end; j++) {
-            if (hashes[j] < best_h) { best_h = hashes[j]; best = j; }
+        while (next_add < end) {
+            while (tail > head && hashes[dq[tail - 1]] > hashes[next_add]) tail--;
+            dq[tail++] = next_add++;
         }
-        if (best == SIZE_MAX || best_h == UINT64_MAX) continue;
-        if ((int64_t)best == last_pos) continue;
+        while (tail > head && dq[head] < s) head++;
+        if (tail == head) continue;
+        size_t best = dq[head];
+        uint64_t best_h = hashes[best];
+        if (best_h == UINT64_MAX) continue;
         /* Emit each distinct minimizer position once, in order. The
          * same position can win several consecutive windows. */
         if (nout > 0 && poss[nout - 1] == (uint32_t)best) continue;
         keys[nout] = best_h;
         poss[nout] = (uint32_t)best;
         nout++;
-        last_pos = (int64_t)best;
     }
+    XFREE(dq);
     XFREE(hashes);
     *out_keys = keys;
     *out_pos = poss;
