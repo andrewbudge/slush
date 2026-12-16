@@ -19,7 +19,7 @@ void slush_config_defaults(SlushConfig *cfg) {
     cfg->canonical = 0;
     cfg->sketch_score = 25; /* 8-bit bins: random ~0.4%; species-level hits >= ~30 */
     cfg->topk = 1;
-    cfg->min_pident = 90.0;
+    cfg->min_pident = -1.0; /* unset: db search resolves by alphabet (nt 90, prot 70) */
     cfg->frag_occ_gate = 0.3;
     cfg->perf_stats = 0;
     cfg->threads = 0;

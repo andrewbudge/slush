@@ -513,6 +513,12 @@ typedef struct {
 static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, size_t qlen) {
     const Db *db = w->db;
     const SlushConfig *cfg = w->cfg;
+    /* Identity gate default by alphabet: nt species-level hits sit at
+     * >=95% identity, protein orthologs at ~90% nominal identity align
+     * at ~91% pident — a uniform 90 gate cut half of aa90s (measured).
+     * Explicit --min-pident always wins. */
+    const double min_pident = cfg->min_pident >= 0 ? cfg->min_pident
+        : (db->p.alphabet == SLUSH_ALPHA_PROTEIN ? 70.0 : 90.0);
     FILE *out = w->mem;
     if (norm == NULL || qlen < (size_t)db->p.k) {
         fprintf(out, "U\t%s\t\t\t0\t0\t%zu\t0\t0.00\t0\t0.00\t0.00\t0\t0\t0\t0\t0\n", qid, qlen);
@@ -744,8 +750,15 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
             if (have) {
                 double pi = slush_aln_pident(&aln);
                 double tc = slush_aln_tcov(&aln, rlen);
+                /* Two-tier acceptance: the tight-slice global alignment
+                 * can overextend into slice flanks (forced end gaps
+                 * depress pident and inflate tcov), so it may only
+                 * pass outright at high identity; borderline results
+                 * go through the anchor-extension confirm below, which
+                 * ends at the true alignment boundary. */
+                double tight_gate = min_pident > 80.0 ? min_pident : 80.0;
                 char status = 0;
-                if (pi + 1e-12 >= cfg->min_pident) {
+                if (pi + 1e-12 >= tight_gate) {
                     if (tc >= 80.0) status = 'A';
                     else if (tc >= 40.0) status = 'F';
                 }
@@ -763,7 +776,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                  * may underestimate (seed insets, indel-segmented
                  * diagonals) — confirm with the margin LOCAL path
                  * below. Clear failures skip the scalar work. */
-                if (!(pi >= cfg->min_pident - 30.0 && tc >= 10.0))
+                if (!(pi >= min_pident - 30.0 && tc >= 10.0))
                     continue;
             }
         }
@@ -829,7 +842,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                 double pi = slush_aln_pident(&xaln);
                 double tc = slush_aln_tcov(&xaln, rlen);
                 char status = 0;
-                if (pi + 1e-12 >= cfg->min_pident) {
+                if (pi + 1e-12 >= min_pident) {
                     if (tc >= 80.0) status = 'A';
                     else if (tc >= 40.0) status = 'F';
                 }
@@ -859,7 +872,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         double pi = slush_aln_pident(&aln);
         double tc = slush_aln_tcov(&aln, rlen);
         char status = 0;
-        if (pi + 1e-12 >= cfg->min_pident) {
+        if (pi + 1e-12 >= min_pident) {
             if (tc >= 80.0) status = 'A';
             else if (tc >= 40.0) status = 'F';
         }

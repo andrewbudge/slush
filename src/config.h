@@ -41,7 +41,7 @@ typedef struct {
     int canonical;
     unsigned sketch_score;
     int topk;
-    double min_pident;
+    double min_pident;   /* <0 = unset (alphabet default in db search) */
     double frag_occ_gate;
     int perf_stats;
     int threads;         /* 0 = unset: SLUSH_THREADS env, else min(cpus, 8) */
