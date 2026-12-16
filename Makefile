@@ -11,7 +11,7 @@ LDLIBS      += $(ZSTD_LIBS)
 
 # SIMD alignment: ksw2 (minimap2's SSE2 kernel) is the default backend.
 # Scalar DP handles local mode, nucleotide, and over-budget cases.
-KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c
+KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c deps/ksw2_extz2_sse.c
 KSW2_OBJS = $(KSW2_SRCS:.c=.o)
 
 CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c src/db.c

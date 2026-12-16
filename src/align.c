@@ -196,6 +196,149 @@ int slush_align_gg2_band(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
     return align_gg2_ksw2(q, n, t, m, alpha, band, out);
 }
 
+/* Decode one extz2 cigar over encoded slices starting at (q0, t0);
+ * accumulates stats, consumed lengths, and the alignment score
+ * rescored from the cigar (matrix scores + linear -5 gap bases,
+ * matching the scalar DP model). The kernel's ez.max/ez.score are
+ * in internal offset units and cannot be used directly. */
+static void extz_decode(const uint8_t *qe, size_t q0, const uint8_t *te, size_t t0,
+                        const ksw_extz_t *ez, const int8_t *mat, int nsym,
+                        size_t *matches, size_t *aln_len, int32_t *score,
+                        size_t *qcons, size_t *tcons) {
+    size_t qp = q0, tp = t0;
+    for (int i = 0; i < ez->n_cigar; i++) {
+        int op = ez->cigar[i] & 0xF;
+        size_t len = ez->cigar[i] >> 4;
+        if (op == 0) {
+            for (size_t j = 0; j < len; j++) {
+                if (qe[qp + j] == te[tp + j]) (*matches)++;
+                *score += mat[qe[qp + j] * nsym + te[tp + j]];
+            }
+            qp += len; tp += len; *aln_len += len;
+        } else if (op == 1) {
+            qp += len; *aln_len += len; *score -= (int32_t)len * 5;
+        } else if (op == 2) {
+            tp += len; *aln_len += len; *score -= (int32_t)len * 5;
+        }
+    }
+    *qcons = qp - q0;
+    *tcons = tp - t0;
+}
+
+#ifdef __SSE2__
+int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                              SlushAlphabet alpha, size_t aq, size_t at, size_t alen,
+                              int band, SlushAlignment *out) {
+    if (n == 0 || m == 0 || alen == 0 || aq + alen > n || at + alen > m) return 0;
+    if (n > INT32_MAX || m > INT32_MAX) return 0;
+    uint8_t *qe = xmalloc(n), *te = xmalloc(m);
+    int nsym;
+    const int8_t *mat;
+    int flag = KSW_EZ_GENERIC_SC | KSW_EZ_EXTZ_ONLY;
+    if (alpha == SLUSH_ALPHA_PROTEIN) {
+        pthread_once(&ksw_once, init_ksw_matrix);
+        for (size_t i = 0; i < n; i++)
+            qe[i] = (q[i] >= 'A' && q[i] <= 'Z') ? (uint8_t)(q[i] - 'A')
+                    : q[i] == '*' ? 26 : 20;
+        for (size_t i = 0; i < m; i++)
+            te[i] = (t[i] >= 'A' && t[i] <= 'Z') ? (uint8_t)(t[i] - 'A')
+                    : t[i] == '*' ? 26 : 20;
+        nsym = KSW_SYMBOLS;
+        mat = ksw_matrix;
+    } else {
+        /* Ambiguous nt bytes become the neutral wildcard symbol (row 4
+         * of NT_MAT5 is all-zero): score 0 against anything, unlike the
+         * gg2 path which refuses ambiguous slices entirely. */
+        for (size_t i = 0; i < n; i++) {
+            switch (q[i]) {
+                case 'A': qe[i] = 0; break;
+                case 'C': qe[i] = 1; break;
+                case 'G': qe[i] = 2; break;
+                case 'T': case 'U': qe[i] = 3; break;
+                default: qe[i] = 4; break;
+            }
+        }
+        for (size_t i = 0; i < m; i++) {
+            switch (t[i]) {
+                case 'A': te[i] = 0; break;
+                case 'C': te[i] = 1; break;
+                case 'G': te[i] = 2; break;
+                case 'T': case 'U': te[i] = 3; break;
+                default: te[i] = 4; break;
+            }
+        }
+        nsym = 5;
+        mat = NT_MAT5;
+    }
+    size_t matches = 0, aln_len = 0;
+    int32_t iscore = 0;
+    for (size_t j = 0; j < alen; j++) {
+        if (qe[aq + j] == te[at + j]) matches++;
+        iscore += mat[qe[aq + j] * nsym + te[at + j]];
+    }
+    aln_len += alen;
+    size_t q_start0 = aq, t_start0 = at;
+    size_t q_end0 = aq + alen, t_end0 = at + alen; /* exclusive */
+    /* Right extension from just after the anchor. */
+    {
+        size_t rq = n - (aq + alen), rt = m - (at + alen);
+        if (rq > 0 && rt > 0) {
+            ksw_extz_t ez;
+            memset(&ez, 0, sizeof(ez));
+            int w = band < 0 ? -1 : band + (int)(rq > rt ? rq - rt : rt - rq);
+            /* Z-drop disabled: confirm extensions must cross diverged
+             * segments inside the chain span (the case scalar LOCAL
+             * rescued); EXTZ_ONLY ends at the max-score endpoint. */
+            ksw_extz2_sse(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
+                          (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            if (ez.cigar != NULL) {
+                size_t qc = 0, tc = 0;
+                extz_decode(qe, aq + alen, te, at + alen, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
+                q_end0 = aq + alen + qc;
+                t_end0 = at + alen + tc;
+                free(ez.cigar);
+            }
+        }
+    }
+    /* Left extension on reversed prefixes (anchor excluded). */
+    {
+        size_t lq = aq, lt = at;
+        if (lq > 0 && lt > 0) {
+            uint8_t *qrev = xmalloc(lq), *trev = xmalloc(lt);
+            for (size_t i = 0; i < lq; i++) qrev[i] = qe[aq - 1 - i];
+            for (size_t i = 0; i < lt; i++) trev[i] = te[at - 1 - i];
+            ksw_extz_t ez;
+            memset(&ez, 0, sizeof(ez));
+            int w = band < 0 ? -1 : band + (int)(lq > lt ? lq - lt : lt - lq);
+            ksw_extz2_sse(NULL, (int)lq, qrev, (int)lt, trev,
+                          (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            if (ez.cigar != NULL) {
+                size_t qc = 0, tc = 0;
+                extz_decode(qrev, 0, trev, 0, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
+                q_start0 = aq - qc;
+                t_start0 = at - tc;
+                free(ez.cigar);
+            }
+            XFREE(qrev);
+            XFREE(trev);
+        }
+    }
+    XFREE(qe);
+    XFREE(te);
+    finish_aln(out, iscore, matches, aln_len, q_end0 - q_start0,
+               t_end0 - t_start0, q_start0 + 1, t_start0 + 1);
+    return aln_len > 0;
+}
+#else
+int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                              SlushAlphabet alpha, size_t aq, size_t at, size_t alen,
+                              int band, SlushAlignment *out) {
+    (void)q; (void)n; (void)t; (void)m; (void)alpha;
+    (void)aq; (void)at; (void)alen; (void)band; (void)out;
+    return 0;
+}
+#endif
+
 #define MAX_ALIGN_CELLS 16000000u
 #define MAX_BANDED_CELLS 64000000u
 #define NEG_INF (-1000000000)

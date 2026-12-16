@@ -33,6 +33,15 @@ int slush_align_gg2(const uint8_t *query, size_t qlen, const uint8_t *target, si
 int slush_align_gg2_band(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
                          SlushAlphabet alphabet, int band, SlushAlignment *out);
 
+/* Anchor extension via ksw2 extz2 (SIMD): extend an exact anchor seed
+ * at (aq, at) spanning alen bases in both directions within the q/t
+ * slices, banded to drift allowance `band`. Combined stats are
+ * reported in slice coordinates. Ambiguous nt bytes are wildcards.
+ * Returns 0 when unavailable (e.g. non-SSE2 build). */
+int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                              SlushAlphabet alpha, size_t aq, size_t at, size_t alen,
+                              int band, SlushAlignment *out);
+
 /* Sum of diagonal scores for an identical sequence (trivial C-hit evidence). */
 int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet);
 
