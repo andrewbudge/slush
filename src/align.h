@@ -24,6 +24,15 @@ int slush_align(const uint8_t *query, size_t qlen, const uint8_t *target, size_t
 int slush_align_gg2(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
                     SlushAlphabet alphabet, SlushAlignment *out);
 
+/* Banded variant: the alignment path is constrained to |i-j| <= band
+ * (band < 0 = unbanded). Caller centres the expected diagonal at 0 by
+ * construction of the slices. The result is the optimum within the
+ * band, which equals the global optimum when the true path stays
+ * inside it (near-exact slices); returns 0 if the end point itself
+ * lies outside the band. */
+int slush_align_gg2_band(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
+                         SlushAlphabet alphabet, int band, SlushAlignment *out);
+
 /* Sum of diagonal scores for an identical sequence (trivial C-hit evidence). */
 int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet);
 

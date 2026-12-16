@@ -683,8 +683,11 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                         aln.send += ts0;
                         have = 1;
                     }
-                } else if (slush_align_gg2(norm + qs0, qlen_s, rseq + ts0, te0 - ts0,
-                                           db->p.alphabet, &aln) == 1) {
+                } else if (slush_align_gg2_band(norm + qs0, qlen_s, rseq + ts0, te0 - ts0,
+                                              db->p.alphabet,
+                                              (int)(qlen_s > (te0 - ts0) ? qlen_s - (te0 - ts0)
+                                                                          : (te0 - ts0) - qlen_s) + 128,
+                                              &aln) == 1) {
                     aln.qstart += qs0;
                     aln.qend += qs0;
                     aln.sstart += ts0;

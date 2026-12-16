@@ -111,7 +111,7 @@ static const int8_t NT_MAT5[25] = {
 };
 
 static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
-                          SlushAlphabet alpha, SlushAlignment *out) {
+                          SlushAlphabet alpha, int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || n > INT32_MAX || m > INT32_MAX) return 0;
     uint8_t *qe = xmalloc(n), *te = xmalloc(m);
     int nsym;
@@ -153,7 +153,7 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
     int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
-                            0, 5, -1, &m_cig, &n_cig, &cig);
+                            0, 5, band, &m_cig, &n_cig, &cig);
     if (cig == NULL) { XFREE(qe); XFREE(te); return 0; }
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
     for (int i = 0; i < n_cig; i++) {
@@ -179,7 +179,7 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
 static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                       SlushAlphabet alpha, SlushAlignMode mode, SlushAlignment *out) {
     if (mode != SLUSH_ALIGN_GLOBAL || alpha != SLUSH_ALPHA_PROTEIN) return 0;
-    return align_gg2_ksw2(q, n, t, m, alpha, out);
+    return align_gg2_ksw2(q, n, t, m, alpha, -1, out);
 }
 
 /* Public ksw2 global alignment for interpreter-style callers (db.c):
@@ -188,7 +188,12 @@ static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
  * caller falls back to scalar DP with exact pair_score semantics). */
 int slush_align_gg2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                     SlushAlphabet alpha, SlushAlignment *out) {
-    return align_gg2_ksw2(q, n, t, m, alpha, out);
+    return align_gg2_ksw2(q, n, t, m, alpha, -1, out);
+}
+
+int slush_align_gg2_band(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
+                         SlushAlphabet alpha, int band, SlushAlignment *out) {
+    return align_gg2_ksw2(q, n, t, m, alpha, band, out);
 }
 
 #define MAX_ALIGN_CELLS 16000000u
