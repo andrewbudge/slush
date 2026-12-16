@@ -682,8 +682,37 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                         w->rc_cap = qlen_s;
                     }
                     slush_revcomp(norm + qs0, qlen_s, w->rcbuf);
-                    if (slush_align_gg2(w->rcbuf, qlen_s, rseq + ts0, te0 - ts0,
-                                        db->p.alphabet, &aln) == 1) {
+                    size_t tlen_s = te0 - ts0;
+                    /* Banded anti-diagonal alignment: in rc-query vs
+                     * forward-ref coordinates the path is a main
+                     * diagonal (offset = anchor_rc - anchor_fwd);
+                     * trim the leading excess of either slice at the
+                     * anchor to centre it at band offset 0. Falls
+                     * back to the unbanded alignment when the anchor
+                     * sits outside the slice or the band cannot reach
+                     * the end point. */
+                    size_t aq_off = (size_t)((int64_t)w->groups[g].a_q - (int64_t)qs0);
+                    size_t at_off = (size_t)((int64_t)w->groups[g].a_t - (int64_t)ts0);
+                    if (aq_off + (size_t)db->p.k <= qlen_s && at_off + (size_t)db->p.k <= tlen_s) {
+                        size_t aq_rc = qlen_s - aq_off - (size_t)db->p.k;
+                        size_t trim_q = 0, trim_t = 0;
+                        const uint8_t *qq = w->rcbuf, *tt = rseq + ts0;
+                        size_t ql = qlen_s, tl = tlen_s;
+                        if (aq_rc > at_off) { trim_q = aq_rc - at_off; qq += trim_q; ql -= trim_q; }
+                        else if (at_off > aq_rc) { trim_t = at_off - aq_rc; tt += trim_t; tl -= trim_t; }
+                        int band = (int)(ql > tl ? ql - tl : tl - ql) + 128;
+                        if (ql > 0 && tl > 0 &&
+                            slush_align_gg2_band(qq, ql, tt, tl, db->p.alphabet, band, &aln) == 1) {
+                            size_t qs1 = aln.qstart + trim_q, qe1 = aln.qend + trim_q;
+                            aln.qstart = qs0 + (qlen_s - qe1 + 1);
+                            aln.qend = qs0 + (qlen_s - qs1 + 1);
+                            aln.sstart += ts0 + trim_t;
+                            aln.send += ts0 + trim_t;
+                            have = 1;
+                        }
+                    }
+                    if (!have && slush_align_gg2(w->rcbuf, qlen_s, rseq + ts0, tlen_s,
+                                                 db->p.alphabet, &aln) == 1) {
                         size_t qs1 = aln.qstart, qe1 = aln.qend;
                         aln.qstart = qs0 + (qlen_s - qe1 + 1);
                         aln.qend = qs0 + (qlen_s - qs1 + 1);
