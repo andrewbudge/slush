@@ -1,19 +1,19 @@
-/* v17 index writer (non-sharded). */
+/* v17 index writer. Records are sketched in batches by a worker pool;
+ * --shards splits each batch into internal chunks whose results are
+ * merged back in input order, so the single output index is identical
+ * regardless of thread/shard counts. */
 #include "build.h"
 
 #include "index.h"
 #include "sketch.h"
 #include "util.h"
 
-#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <zlib.h>
-#include <zstd.h>
 
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
@@ -25,7 +25,6 @@ typedef struct {
     uint32_t len;
     uint8_t *sketch;
     uint64_t exact_key;
-    uint64_t src_off, src_len;
 } Hit;
 
 typedef struct { uint32_t key, rid; } Post32;
@@ -45,57 +44,6 @@ static char *index_suffix(const char *path, const char *suffix) {
     char *out = xmalloc(n + m + 1);
     memcpy(out, path, n);
     memcpy(out + n, suffix, m + 1);
-    return out;
-}
-
-static int plain_fasta_path(const char *p) {
-    static const char *const compressed[] = {".gz", ".zst", ".bgz", ".bgzf", ".fq", ".fastq"};
-    size_t n = strlen(p);
-    char lower[512];
-    if (n >= sizeof(lower)) n = sizeof(lower) - 1;
-    for (size_t i = 0; i < n; i++) lower[i] = (p[i] >= 'A' && p[i] <= 'Z') ? p[i] + 32 : p[i];
-    lower[n] = '\0';
-    for (size_t i = 0; i < sizeof(compressed) / sizeof(compressed[0]); i++) {
-        size_t m = strlen(compressed[i]);
-        if (n >= m && strcmp(lower + n - m, compressed[i]) == 0) return 0;
-    }
-    return 1;
-}
-
-/* (byte offset, raw sequence byte length) for each FASTA record, including
- * records later skipped for length. */
-typedef struct { uint64_t off, len; } SrcOffset;
-static SrcOffset *scan_offsets(const char *path, size_t *out_n) {
-    *out_n = 0;
-    if (!plain_fasta_path(path)) return NULL;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return NULL; }
-    size_t len = (size_t)st.st_size;
-    const uint8_t *b = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (b == MAP_FAILED) return NULL;
-    SrcOffset *out = NULL;
-    size_t n = 0, cap = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (b[i] != '>') continue;
-        size_t j = i + 1;
-        while (j < len && b[j] != '\n') j++;
-        size_t ss = (j + 1 < len) ? j + 1 : len;
-        size_t k = ss, se = len;
-        while (k < len) {
-            if (b[k] == '>' && (k == 0 || b[k - 1] == '\n')) { se = k; break; }
-            k++;
-        }
-        if (n == cap) { cap = cap ? cap * 2 : 16; out = xrealloc(out, cap * sizeof(SrcOffset)); }
-        out[n].off = ss;
-        out[n].len = se - ss;
-        n++;
-        i = se ? se - 1 : len;
-    }
-    munmap((void *)b, len);
-    *out_n = n;
     return out;
 }
 
@@ -150,6 +98,89 @@ static void parse_meta(const char *header, SlushHeaderFormat fmt,
             *org = trim(lb + 1, lb + rem - 1);
         }
     }
+}
+
+/* ---- batched multi-threaded record processing -------------------------
+ * The reader copies one batch of records (bounded by count and by raw
+ * sequence bytes), workers sketch them in shards (chunks) grabbed from
+ * an atomic counter, and the caller merges per-record results back in
+ * input order. Output order therefore never depends on scheduling. */
+#define INDEX_BATCH_RECORDS 8192u
+#define INDEX_BATCH_BYTES (32u << 20)
+
+enum { IDXREC_INVALID = 0, IDXREC_SHORT = 1, IDXREC_KEEP = 2 };
+
+typedef struct {
+    char *header;     /* owned: reconstructed "name comment" header */
+    uint8_t *seq;     /* owned: raw sequence copy from kseq */
+    size_t seq_len;
+    Hit hit;          /* valid when status == IDXREC_KEEP */
+    int status;
+} IndexInput;
+
+typedef struct {
+    IndexInput *recs;
+    size_t n;
+    const SlushIndexParams *params;
+    SlushHeaderFormat header_format;
+    size_t minlen;
+    size_t chunk_records;
+    size_t nchunks;
+    atomic_size_t next_chunk;
+} IndexWorkerCtx;
+
+static char *record_header(const kseq_t *ks) {
+    char *header = xstrdup(ks->name.s ? ks->name.s : "");
+    if (ks->comment.s && ks->comment.l > 0) {
+        size_t hn = strlen(header), cn = (size_t)ks->comment.l;
+        char *full = xmalloc(hn + cn + 2);
+        memcpy(full, header, hn);
+        full[hn] = ' ';
+        memcpy(full + hn + 1, ks->comment.s, cn);
+        full[hn + cn + 1] = '\0';
+        XFREE(header);
+        header = full;
+    }
+    return header;
+}
+
+static int process_index_record(const SlushIndexParams *params,
+                                SlushHeaderFormat fmt, size_t minlen,
+                                const char *header, const uint8_t *seq,
+                                size_t seq_len, Hit *out) {
+    memset(out, 0, sizeof(*out));
+    size_t epos = 0, nlen = 0;
+    uint8_t *norm = slush_normalize(seq, seq_len, &params->sketch, &nlen, &epos);
+    if (norm == NULL) return IDXREC_INVALID;
+    if (nlen < minlen) { XFREE(norm); return IDXREC_SHORT; }
+    parse_meta(header, fmt, &out->id, &out->accession, &out->organism);
+    out->len = (uint32_t)nlen;
+    out->sketch = xmalloc(slush_sketch_bytes(&params->sketch));
+    slush_sketch(norm, nlen, &params->sketch, out->sketch, NULL);
+    out->exact_key = slush_exact_key(norm, nlen, &params->sketch);
+    XFREE(norm);
+    return IDXREC_KEEP;
+}
+
+static void *index_worker_main(void *arg) {
+    IndexWorkerCtx *ctx = arg;
+    for (;;) {
+        size_t chunk = atomic_fetch_add_explicit(&ctx->next_chunk, 1,
+                                                  memory_order_relaxed);
+        if (chunk >= ctx->nchunks) break;
+        size_t begin = chunk * ctx->chunk_records;
+        if (begin >= ctx->n) break;
+        size_t end = begin + ctx->chunk_records;
+        if (end > ctx->n) end = ctx->n;
+        for (size_t i = begin; i < end; i++) {
+            IndexInput *r = &ctx->recs[i];
+            r->status = process_index_record(ctx->params, ctx->header_format,
+                                             ctx->minlen, r->header, r->seq,
+                                             r->seq_len, &r->hit);
+        }
+    }
+    slush_sketch_thread_cleanup();
+    return NULL;
 }
 
 static void postcard_str(FILE *f, const char *s) {
@@ -269,13 +300,15 @@ static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
     XFREE(path);
 }
 
+static void free_hit(Hit *h) {
+    XFREE(h->id);
+    XFREE(h->accession);
+    XFREE(h->organism);
+    XFREE(h->sketch);
+}
+
 static void free_hits(Hit *hits, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        XFREE(hits[i].id);
-        XFREE(hits[i].accession);
-        XFREE(hits[i].organism);
-        XFREE(hits[i].sketch);
-    }
+    for (size_t i = 0; i < n; i++) free_hit(&hits[i]);
     XFREE(hits);
 }
 
@@ -302,14 +335,26 @@ int slush_cmd_index(const SlushConfig *cfg) {
     if (slush_sp_new(&params.sketch, params.sketch.k, params.sketch.bins, alpha, canonical) != 0)
         slush_die("invalid sketch parameters");
     if (params.bucket_bits < 1 || params.bucket_bits > 28) slush_die("invalid bucket bits");
-    if (cfg->shards > 1)
-        slush_warn("--shards is not implemented in the C writer; using a single pass");
+    /* Worker/shard resolution: --threads > SLUSH_THREADS > min(cpus, 8)
+     * via slush_resolve_threads(). --shards is the number of chunks per
+     * batch (0 = auto: 4 per worker); shards==1 forces one chunk, hence
+     * one worker, per batch. */
+    size_t nworkers = (size_t)slush_resolve_threads(cfg);
+    size_t desired_shards;
+    if (cfg->shards == 0) {
+        desired_shards = nworkers * 4;
+    } else if (cfg->shards == 1) {
+        nworkers = 1;
+        desired_shards = 1;
+    } else {
+        if (nworkers > (size_t)cfg->shards) nworkers = (size_t)cfg->shards;
+        desired_shards = (size_t)cfg->shards;
+    }
+    if (nworkers == 0) nworkers = 1;
     uint32_t version = PLSH_VERSION; /* v17: compare-only, no fragment tier */
 
     size_t floorlen = params.sketch.k > 6 ? (size_t)params.sketch.k : 6;
     size_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
-    size_t nsrc = 0;
-    SrcOffset *srcs = scan_offsets(cfg->input, &nsrc);
 
     gzFile fp = gzopen(cfg->input, "rb");
     if (fp == NULL) slush_die("cannot open %s", cfg->input);
@@ -317,47 +362,75 @@ int slush_cmd_index(const SlushConfig *cfg) {
     Hit *hits = NULL;
     size_t n = 0, cap = 0;
     size_t skipped_short = 0, skipped_invalid = 0;
-    size_t ordinal = 0;
-    int rc;
+    IndexInput *recs = xmalloc(INDEX_BATCH_RECORDS * sizeof(IndexInput));
+    pthread_t *tids = xmalloc(nworkers * sizeof(pthread_t));
+    IndexWorkerCtx ctx;
+    ctx.recs = recs;
+    ctx.params = &params;
+    ctx.header_format = cfg->header_format;
+    ctx.minlen = minlen;
+    atomic_init(&ctx.next_chunk, 0);
 
-    LOG("sketching %s", cfg->input);
-    while ((rc = kseq_read(ks)) >= 0) {
-        size_t src_off = 0, src_len = 0;
-        if (ordinal < nsrc) { src_off = srcs[ordinal].off; src_len = srcs[ordinal].len; }
-        ordinal++;
-        size_t epos = 0, nlen = 0;
-        uint8_t *norm = slush_normalize((const uint8_t *)ks->seq.s, (size_t)ks->seq.l,
-                                        &params.sketch, &nlen, &epos);
-        if (norm == NULL) { skipped_invalid++; continue; }
-        if (nlen < minlen) { skipped_short++; XFREE(norm); continue; }
-        if (cfg->limit && n >= cfg->limit) { XFREE(norm); break; }
-
-        char *header = xstrdup(ks->name.s ? ks->name.s : "");
-        if (ks->comment.s && ks->comment.l > 0) {
-            size_t hn = strlen(header), cn = (size_t)ks->comment.l;
-            char *full = xmalloc(hn + cn + 2);
-            memcpy(full, header, hn);
-            full[hn] = ' ';
-            memcpy(full + hn + 1, ks->comment.s, cn);
-            full[hn + cn + 1] = '\0';
-            XFREE(header);
-            header = full;
+    LOG("sketching %s with %zu threads (%zu shards per batch)", cfg->input, nworkers,
+        cfg->shards ? (size_t)cfg->shards : nworkers * 4);
+    for (;;) {
+        size_t nb = 0, batch_bytes = 0;
+        while (nb < INDEX_BATCH_RECORDS && batch_bytes < INDEX_BATCH_BYTES) {
+            if (kseq_read(ks) < 0) break;
+            IndexInput *r = &recs[nb];
+            memset(r, 0, sizeof(*r));
+            r->header = record_header(ks);
+            r->seq_len = (size_t)ks->seq.l;
+            r->seq = xmalloc(r->seq_len ? r->seq_len : 1);
+            if (r->seq_len) memcpy(r->seq, ks->seq.s, r->seq_len);
+            nb++;
+            batch_bytes += r->seq_len;
         }
-        if (n == cap) { cap = cap ? cap * 2 : 256; hits = xrealloc(hits, cap * sizeof(Hit)); }
-        Hit *h = &hits[n++];
-        parse_meta(header, cfg->header_format, &h->id, &h->accession, &h->organism);
-        XFREE(header);
-        h->len = (uint32_t)nlen;
-        h->sketch = xmalloc(slush_sketch_bytes(&params.sketch));
-        slush_sketch(norm, nlen, &params.sketch, h->sketch, NULL);
-        h->exact_key = slush_exact_key(norm, nlen, &params.sketch);
-        h->src_off = src_off;
-        h->src_len = src_len;
-        XFREE(norm);
+        if (nb == 0) break;
+
+        size_t shards = desired_shards;
+        if (shards > nb) shards = nb;
+        if (shards == 0) shards = 1;
+        ctx.n = nb;
+        ctx.chunk_records = (nb + shards - 1) / shards;
+        ctx.nchunks = (nb + ctx.chunk_records - 1) / ctx.chunk_records;
+        atomic_store_explicit(&ctx.next_chunk, 0, memory_order_relaxed);
+        size_t nt = nworkers;
+        if (nt > ctx.nchunks) nt = ctx.nchunks;
+        if (nt == 0) nt = 1;
+        for (size_t i = 0; i < nt; i++) {
+            if (pthread_create(&tids[i], NULL, index_worker_main, &ctx) != 0)
+                slush_die("pthread_create failed");
+        }
+        for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
+
+        for (size_t i = 0; i < nb; i++) {
+            IndexInput *r = &recs[i];
+            if (r->status == IDXREC_INVALID) {
+                skipped_invalid++;
+            } else if (r->status == IDXREC_SHORT) {
+                skipped_short++;
+            } else if (r->status == IDXREC_KEEP) {
+                if (cfg->limit && n >= (size_t)cfg->limit) {
+                    free_hit(&r->hit);
+                } else {
+                    if (n == cap) {
+                        cap = cap ? cap * 2 : 256;
+                        hits = xrealloc(hits, cap * sizeof(Hit));
+                    }
+                    hits[n++] = r->hit;
+                }
+            }
+            XFREE(r->header);
+            XFREE(r->seq);
+            memset(r, 0, sizeof(*r));
+        }
+        if (cfg->limit && n >= (size_t)cfg->limit) break;
     }
+    XFREE(recs);
+    XFREE(tids);
     kseq_destroy(ks);
     gzclose(fp);
-    XFREE(srcs);
     if (n >= (1ULL << 32)) slush_die("n_hits exceeds u32 ref ids");
 
     /* Adaptive bucket count when not specified: size the bucket arrays
@@ -376,6 +449,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     LOG("writing %s", cfg->output);
     FILE *f = fopen(cfg->output, "wb");
     if (f == NULL) slush_die("cannot create %s", cfg->output);
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
 
     size_t tier_bands = slush_tier_bands(&params.sketch);
     size_t stride = slush_sketch_bytes(&params.sketch) + 4;
@@ -402,6 +476,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     offs[0] = 0;
     FILE *cold = tmpfile();
     if (cold == NULL) slush_die("cannot create temp file");
+    setvbuf(cold, NULL, _IOFBF, 1 << 20);
     /* Build postings with per-hit scratch buffers. */
     uint32_t *bk = xmalloc((tier_bands ? tier_bands : 1) * sizeof(uint32_t));
     for (size_t i = 0; i < n; i++) {

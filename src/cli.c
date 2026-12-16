@@ -39,7 +39,8 @@ static void usage_index(FILE *out) {
         "                        (default: token)\n"
         "  --min-len N           minimum sequence length (default: 1)\n"
         "  --limit N             index at most N sequences (default: all)\n"
-        "  --shards N            number of index shards (default: 1)\n"
+        "  --shards N            internal shards per batch (default: 4x threads);\n"
+        "                        shards are merged into a single index\n"
         "  --profile P           preset: protein (default) or nucleotide\n"
         "  --kmer N              k-mer length (default: profile-dependent)\n"
         "  --bins N              number of hash bins (default: profile-dependent)\n"
@@ -47,6 +48,8 @@ static void usage_index(FILE *out) {
         "  --canonical           use canonical k-mers (nucleotide only)\n"
         "  --bucket-bits N       hash bucket size as 2^N (default: adaptive\n"
         "                        by ref count, clamped 12..24)\n"
+        "  --threads N           worker threads (default: min(cpus,8); --threads\n"
+        "                        overrides SLUSH_THREADS)\n"
 
         "  -h, --help            show this help\n",
         out);
@@ -64,6 +67,8 @@ static void usage_createdb(FILE *out) {
         "  --window N            minimizer window in k-mers (default: profile-dependent)\n"
         "  --alphabet ALPH       protein or nucleotide\n"
         "  --canonical           use canonical k-mers (nucleotide only)\n"
+        "  --threads N           worker threads (default: min(cpus,8); --threads\n"
+        "                        overrides SLUSH_THREADS)\n"
         "  -h, --help            show this help\n",
         out);
 }
@@ -146,6 +151,7 @@ static const ko_longopt_t index_opts[] = {
     {"alphabet", ko_required_argument, 'a'},
     {"canonical", ko_no_argument, 'C'},
     {"bucket-bits", ko_required_argument, 'B'},
+    {"threads", ko_required_argument, 't'},
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
 };
@@ -183,6 +189,7 @@ static const ko_longopt_t createdb_opts[] = {
     {"window", ko_required_argument, 'w'},
     {"alphabet", ko_required_argument, 'a'},
     {"canonical", ko_no_argument, 'C'},
+    {"threads", ko_required_argument, 't'},
     {"help", ko_no_argument, 'h'},
     {NULL, 0, 0},
 };
@@ -228,12 +235,12 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
     switch (cfg->cmd) {
         case SLUSH_CMD_INDEX:
             long_opts = index_opts;
-            short_opts = "H:m:L:S:P:k:b:a:CBh";
+            short_opts = "H:m:L:S:P:k:b:a:CBth";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_CREATEDB:
             long_opts = createdb_opts;
-            short_opts = "H:m:P:k:w:a:Ch";
+            short_opts = "H:m:P:k:w:a:Cth";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_SEARCH:

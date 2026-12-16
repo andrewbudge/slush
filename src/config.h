@@ -34,7 +34,7 @@ typedef struct {
     SlushAlphabet alphabet;
     unsigned min_len;
     unsigned long limit;
-    unsigned shards;
+    unsigned shards;   /* index: internal chunks per batch (0 = auto) */
     int kmer;          /* -1 = use profile default */
     int bins;          /* -1 = use profile default */
     int bucket_bits;   /* -1 = use profile default */

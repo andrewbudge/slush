@@ -28,14 +28,27 @@ build_golden protein-b12     tests/fixtures/small.slsh tests/fixtures/refs.faa -
 build_golden token           "$G/token.slsh"          tests/fixtures/refs.faa --bucket-bits 12
 build_golden nucleotide      tests/fixtures/nt.slsh   tests/fixtures/nt.faa   --header-format pipe --profile nucleotide --bucket-bits 12
 
-# Databases (.slshdb) must also build byte-identically.
-for spec in "smalldb:tests/fixtures/refs.faa:" "ntdb:tests/fixtures/nt.faa:--profile nucleotide"; do
-    name=${spec%%:*}; rest=${spec#*:}; input=${rest%%:*}; flags=${rest#*:}
+# Threaded/sharded builds must be byte-identical to the single-threaded
+# goldens: shards are merged in input order into one index.
+build_golden token-t1s1      "$G/token.slsh"          tests/fixtures/refs.faa --bucket-bits 12 --threads 1 --shards 1
+build_golden token-t8s7      "$G/token.slsh"          tests/fixtures/refs.faa --bucket-bits 12 --threads 8 --shards 7
+build_golden nucleotide-t8s5 tests/fixtures/nt.slsh   tests/fixtures/nt.faa   --header-format pipe --profile nucleotide --bucket-bits 12 --threads 8 --shards 5
+
+# Databases (.slshdb) must also build byte-identically, including across
+# thread counts (worker results are merged in input order).
+check_db() {
+    golden=$1 input=$2; shift 2
     # shellcheck disable=SC2086
-    "$SLUSH" createdb $flags "$input" "$tmp/$name.slshdb" >/dev/null 2>&1
-    if ! cmp "$G/$name.slshdb" "$tmp/$name.slshdb"; then
-        echo "index FAILED: $name (.slshdb)" >&2
+    "$SLUSH" createdb "$@" "$input" "$tmp/out.slshdb" >/dev/null 2>&1
+    if ! cmp "$G/$golden.slshdb" "$tmp/out.slshdb"; then
+        echo "index FAILED: $golden (.slshdb)" >&2
         exit 1
     fi
-    echo "index ok: $name"
-done
+    echo "index ok: $golden $*"
+}
+check_db smalldb tests/fixtures/refs.faa
+check_db ntdb tests/fixtures/nt.faa --profile nucleotide
+check_db smalldb tests/fixtures/refs.faa --threads 1
+check_db smalldb tests/fixtures/refs.faa --threads 8
+check_db ntdb tests/fixtures/nt.faa --profile nucleotide --threads 1
+check_db ntdb tests/fixtures/nt.faa --profile nucleotide --threads 8
