@@ -288,6 +288,8 @@ int slush_cmd_index(const SlushConfig *cfg) {
 
     LOG("sketching %s with %zu threads (%zu shards per batch)", cfg->input, nworkers,
         cfg->shards ? (size_t)cfg->shards : nworkers * 4);
+    slush_status_start("records", "indexed", "rec");
+    size_t seen = 0;
     for (;;) {
         size_t nb = 0, batch_bytes = 0;
         while (nb < INDEX_BATCH_RECORDS && batch_bytes < INDEX_BATCH_BYTES) {
@@ -337,8 +339,11 @@ int slush_cmd_index(const SlushConfig *cfg) {
             XFREE(r->seq);
             memset(r, 0, sizeof(*r));
         }
+        seen += nb;
+        slush_status(seen, n);
         if (cfg->limit && n >= (size_t)cfg->limit) break;
     }
+    slush_status_done(seen, n);
     XFREE(recs);
     XFREE(tids);
     kseq_destroy(ks);

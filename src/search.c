@@ -316,7 +316,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     Worker *workers = xmalloc((size_t)nthreads * sizeof(Worker));
     pthread_t *tids = xmalloc((size_t)nthreads * sizeof(pthread_t));
     uint64_t nqueries = 0, nhits = 0, cand_sum = 0;
-    slush_status_start();
+    slush_status_start("queries", "hits", "q");
     int rc;
     while ((rc = kseq_read(seq)) >= 0) {
         size_t nb = 0;

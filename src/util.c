@@ -90,11 +90,17 @@ void slush_log(const char *file, int line, const char *fmt, ...) {
 static uint64_t g_status_start_ns;
 static uint64_t g_status_last;
 static int g_status_active;
+static const char *g_status_done_label = "queries";
+static const char *g_status_hits_label = "hits";
+static const char *g_status_rate_label = "q";
 
-void slush_status_start(void) {
+void slush_status_start(const char *done_label, const char *hits_label, const char *rate_label) {
     g_status_start_ns = slush_now_ns();
     g_status_last = 0;
     g_status_active = 1;
+    if (done_label) g_status_done_label = done_label;
+    if (hits_label) g_status_hits_label = hits_label;
+    if (rate_label) g_status_rate_label = rate_label;
 }
 
 void slush_status(uint64_t done, uint64_t hits) {
@@ -110,9 +116,10 @@ void slush_status(uint64_t done, uint64_t hits) {
     double elapsed_s = (double)elapsed_ns / 1e9;
     double rate = elapsed_s > 0 ? (double)done / elapsed_s : 0;
 
-    fprintf(stderr, "\r[INFO] %s queries=%llu hits=%llu %.0f q/s (%.1fs)",
-            start_time_str(), (unsigned long long)done, (unsigned long long)hits,
-            rate, elapsed_s);
+    fprintf(stderr, "\r[INFO] %s %s=%llu %s=%llu %.0f %s/s (%.1fs)",
+            start_time_str(), g_status_done_label,
+            (unsigned long long)done, g_status_hits_label, (unsigned long long)hits,
+            rate, g_status_rate_label, elapsed_s);
     fflush(stderr);
 }
 
@@ -122,8 +129,9 @@ void slush_status_done(uint64_t done, uint64_t hits) {
     double elapsed_s = (double)elapsed_ns / 1e9;
 
     /* Overwrite the in-place line with final newline */
-    fprintf(stderr, "\r[INFO] %s processed %llu queries, %llu hits (%.1fs)\n",
-            start_time_str(), (unsigned long long)done, (unsigned long long)hits, elapsed_s);
+    fprintf(stderr, "\r[INFO] %s processed %llu %s, %llu %s (%.1fs)\n",
+            start_time_str(), (unsigned long long)done, g_status_done_label,
+            (unsigned long long)hits, g_status_hits_label, elapsed_s);
 }
 
 int slush_resolve_threads(const SlushConfig *cfg) {

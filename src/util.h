@@ -23,8 +23,10 @@ void slush_warn(const char *fmt, ...);
 void slush_log(const char *file, int line, const char *fmt, ...);
 #define LOG(...) slush_log(__FILE__, __LINE__, __VA_ARGS__)
 
-/* Periodic status lines during long searches. */
-void slush_status_start(void);
+/* Periodic status lines during long-running commands. The labels name
+ * the two counters and the rate unit, e.g. ("queries", "hits", "q")
+ * for search and ("records", "indexed", "rec") for index/createdb. */
+void slush_status_start(const char *done_label, const char *hits_label, const char *rate_label);
 void slush_status(uint64_t done, uint64_t hits);
 void slush_status_done(uint64_t done, uint64_t hits);
 

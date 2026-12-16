@@ -652,6 +652,8 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     atomic_init(&ctx.next_chunk, 0);
 
     LOG("createdb: reading %s with %zu threads", cfg->input, nworkers);
+    slush_status_start("records", "indexed", "rec");
+    size_t seen = 0;
     int rc = 0;
     for (;;) {
         size_t nb = 0, batch_bytes = 0;
@@ -746,7 +748,10 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
             XFREE(in->seq);
             memset(in, 0, sizeof(*in));
         }
+        seen += nb;
+        slush_status(seen, nrefs);
     }
+    slush_status_done(seen, nrefs);
     kseq_destroy(ks);
     gzclose(fp);
     if (rc < -1) slush_warn("error reading %s", cfg->input);
@@ -1549,7 +1554,7 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
     }
 
     uint64_t nqueries = 0, nhits = 0, ncands = 0;
-    slush_status_start();
+    slush_status_start("queries", "hits", "q");
     int rc;
     while ((rc = kseq_read(ks)) >= 0) {
         size_t nb = 0;
