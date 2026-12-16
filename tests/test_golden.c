@@ -37,6 +37,26 @@ size_t unhex(const char *s, uint8_t *out, size_t cap) {
     return n;
 }
 
+uint64_t parse_hex_u64(const char *s) {
+    uint64_t v = 0;
+    int d;
+    while ((d = hexval(*s)) >= 0) {
+        v = (v << 4) | (uint64_t)d;
+        s++;
+    }
+    return v;
+}
+
+uint32_t parse_hex_u32(const char *s) {
+    uint32_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        int d = hexval(s[i]);
+        if (d < 0) break;
+        v = (v << 4) | (uint32_t)d;
+    }
+    return v;
+}
+
 void load_golden(void) {
     FILE *f = fopen("tests/golden.txt", "rb");
     if (f == NULL) slush_die("cannot open tests/golden.txt (run from repo root)");

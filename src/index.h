@@ -5,6 +5,11 @@
 #include <stdint.h>
 
 #include "sketch.h"
+#include "util.h"
+
+/* .slsh format v17: band + exact postings only (no fragment tier). */
+#define PLSH_MAGIC "PLSH"
+#define PLSH_VERSION 17u
 
 typedef struct {
     SlushSketchParams sketch;
@@ -29,8 +34,8 @@ typedef struct {
     size_t stride;
     SlushIndexParams params;
     size_t hot_off, off_off, bands_off, band_buckets_off;
-    size_t frag_off, frag_buckets_off, exact_off, exact_buckets_off, cold_off;
-    SlushPostings bands, frag, exact;
+    size_t exact_off, exact_buckets_off, cold_off;
+    SlushPostings bands, exact;
     uint32_t version;
 } SlushIndex;
 
@@ -39,15 +44,8 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
 void slush_index_close(SlushIndex *idx);
 
 /* Hot accessors are inlined: postings reads sit in the candidate
- * collection inner loop (gprofng: slush_pkey_at ~23% of nt compare). */
-static inline uint32_t slush_rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-static inline uint64_t slush_rd64(const uint8_t *p) {
-    return (uint64_t)slush_rd32(p) | ((uint64_t)slush_rd32(p + 4) << 32);
-}
-
+ * collection inner loop (gprofng: slush_pkey_at ~23% of nt compare).
+ * slush_rd32/slush_rd64 live in util.h. */
 static inline const uint8_t *slush_index_sketch(const SlushIndex *idx, uint32_t rid) {
     if ((uint64_t)rid >= idx->n_hits) return NULL;
     return idx->map + idx->hot_off + (size_t)rid * idx->stride;

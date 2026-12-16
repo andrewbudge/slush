@@ -33,10 +33,8 @@ static void test_small_index(void) {
 
     uint32_t keys[64];
     const char *hex = field(golden_text(), "protein.band_keys");
-    for (size_t j = 0; j < 64; j++, hex += 8) {
-        keys[j] = 0;
-        for (size_t h = 0; h < 8; h++) keys[j] = (keys[j] << 4) | (uint32_t)hexval(hex[h]);
-    }
+    for (size_t j = 0; j < 64; j++, hex += 8)
+        keys[j] = parse_hex_u32(hex);
     size_t lo, hi;
     for (size_t j = 0; j < 64; j++) {
         slush_prange(&idx.bands, keys[j], &lo, &hi);
@@ -50,12 +48,7 @@ static void test_small_index(void) {
         CHECK(have0 && have1);
     }
 
-    uint64_t exact = 0;
-    for (const char *p = field(golden_text(), "protein.exact_key"); *p; p++) {
-        int d = hexval(*p);
-        if (d < 0) break;
-        exact = (exact << 4) | (uint64_t)d;
-    }
+    uint64_t exact = parse_hex_u64(field(golden_text(), "protein.exact_key"));
     slush_prange(&idx.exact, exact, &lo, &hi);
     int have0 = 0, have1 = 0;
     for (size_t i = lo; i < hi; i++) {

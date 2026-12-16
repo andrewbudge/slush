@@ -6,17 +6,9 @@
 
 #include "xxhash.h"
 
-/* splitmix64 finalizer; frozen format constant. */
-static uint64_t mix(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
-/* mix(byte + 1) for all 256 byte values. Precomputed (not lazily initialized)
- * so sketching is thread-safe and allocation-free. Generated from the same
- * mix() above and pinned by tests/golden.txt. */
+/* slush_mix64(byte + 1) for all 256 byte values. Precomputed (not lazily
+ * initialized) so sketching is thread-safe and allocation-free. Generated
+ * from the same slush_mix64() in util.h and pinned by tests/golden.txt. */
 static const uint64_t SLUSH_SEEDS[256] = {
     0x910a2dec89025cc1ULL, 0x975835de1c9756ceULL, 0x1d0b14e4db018fedULL, 0x6e73e372e2338acaULL,
     0x63033b0ca389c35aULL, 0xbd64a5d9adefe000ULL, 0x63cbe1e459320dd7ULL, 0x9e5651b0ef953636ULL,
@@ -91,7 +83,7 @@ static unsigned char upper(unsigned char b) {
 }
 
 static int valid_bins(int bins) {
-    return bins >= 32 && bins <= 4096 && (bins & (bins - 1)) == 0;
+    return bins >= 32 && bins <= SLUSH_MAX_BINS && (bins & (bins - 1)) == 0;
 }
 
 void slush_sp_protein_default(SlushSketchParams *p) {
@@ -112,7 +104,6 @@ int slush_sp_new(SlushSketchParams *p, int k, int bins, SlushAlphabet alpha, int
 }
 
 size_t slush_sketch_bytes(const SlushSketchParams *p) { return (size_t)p->bins; }
-size_t slush_occ_words(const SlushSketchParams *p) { return (size_t)p->bins / 64; }
 size_t slush_tier_bands(const SlushSketchParams *p) { return (size_t)p->bins / 4; }
 
 uint8_t *slush_normalize(const uint8_t *seq, size_t len, const SlushSketchParams *p,
@@ -216,29 +207,26 @@ static inline uint64_t ror64(uint64_t x, unsigned n) {
     return n == 0 ? x : (x >> n) | (x << (64 - n));
 }
 
-static __thread uint64_t *tls_mins, *tls_snap, *tls_occ;
-static __thread size_t tls_mins_cap, tls_snap_cap, tls_occ_cap;
+static __thread uint64_t *tls_mins, *tls_snap;
+static __thread size_t tls_mins_cap, tls_snap_cap;
 
 /* Free this thread's retained sketch buffers. Workers must call this
  * before exiting, or valgrind reports the buffers as definite leaks. */
 void slush_sketch_thread_cleanup(void) {
     free(tls_mins);
     free(tls_snap);
-    free(tls_occ);
     free(tls_rc);
-    tls_mins = tls_snap = tls_occ = NULL;
+    tls_mins = tls_snap = NULL;
     tls_rc = NULL;
-    tls_mins_cap = tls_snap_cap = tls_occ_cap = tls_rc_cap = 0;
+    tls_mins_cap = tls_snap_cap = tls_rc_cap = 0;
 }
 
 void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
-                  uint8_t *out, uint64_t *occ) {
+                  uint8_t *out) {
     const size_t bins = (size_t)p->bins;
     const unsigned k = (unsigned)p->k;
     const unsigned shift = 64u - (unsigned)__builtin_ctz((unsigned)bins);
     uint64_t *mins = tls_grow_words(&tls_mins, &tls_mins_cap, bins);
-    uint64_t *occupancy = tls_grow_words(&tls_occ, &tls_occ_cap, slush_occ_words(p));
-    memset(occupancy, 0, slush_occ_words(p) * sizeof(uint64_t));
     for (size_t i = 0; i < bins; i++) mins[i] = UINT64_MAX;
 
     if (len >= k) {
@@ -267,9 +255,8 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
                          ^ rol64(SLUSH_SEEDS[complement_byte(b)], k - 1);
                 }
             }
-            uint64_t wh = p->canonical ? mix(h < hr ? h : hr) : h;
+            uint64_t wh = p->canonical ? slush_mix64(h < hr ? h : hr) : h;
             size_t bin = (size_t)(wh >> shift);
-            occupancy[bin / 64] |= 1ULL << (bin % 64);
             if (wh < mins[bin]) mins[bin] = wh;
         }
     }
@@ -280,7 +267,7 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     for (size_t i = 0; i < bins; i++) {
         if (snapshot[i] != UINT64_MAX) continue;
         for (uint64_t attempt = 0; attempt < 1024; attempt++) {
-            size_t j = (size_t)(mix(((uint64_t)i << 32) | attempt) % (uint64_t)bins);
+            size_t j = (size_t)(slush_mix64(((uint64_t)i << 32) | attempt) % (uint64_t)bins);
             if (snapshot[j] != UINT64_MAX) {
                 mins[i] = snapshot[j];
                 break;
@@ -289,18 +276,6 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     }
     memset(out, 0, slush_sketch_bytes(p));
     for (size_t i = 0; i < bins; i++) out[i] = (uint8_t)(mins[i] & 0xFF);
-    if (occ) memcpy(occ, occupancy, slush_occ_words(p) * sizeof(uint64_t));
-}
-
-static uint64_t rd64le(const uint8_t *p) {
-    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16)
-         | ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40)
-         | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
-}
-
-static uint32_t rd32le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
 }
 
 /* Count equal bytes (one per bin) between two sketches. SWAR zero-byte
@@ -312,7 +287,7 @@ uint32_t slush_matching_bins(const uint8_t *a, const uint8_t *b, size_t bytes) {
     uint32_t m = 0;
     size_t i = 0;
     for (; i + 8 <= bytes; i += 8) {
-        uint64_t x = rd64le(a + i) ^ rd64le(b + i);
+        uint64_t x = slush_rd64(a + i) ^ slush_rd64(b + i);
         uint64_t nonzero = (x & 0x8080808080808080ULL)
             | (((x & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL)
                & 0x8080808080808080ULL);
@@ -336,6 +311,6 @@ uint32_t slush_sketch_score(uint32_t bin_distance, int bins) {
 size_t slush_band_keys(const uint8_t *sk, const SlushSketchParams *p, uint32_t *out) {
     size_t bands = slush_tier_bands(p);
     for (size_t j = 0; j < bands; j++)
-        out[j] = rd32le(sk + j * 4) ^ ((uint32_t)j * 0x9E3779B1u);
+        out[j] = slush_rd32(sk + j * 4) ^ ((uint32_t)j * 0x9E3779B1u);
     return bands;
 }

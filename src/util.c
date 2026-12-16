@@ -1,6 +1,7 @@
 #include "util.h"
 
 #include <stdarg.h>
+#include <sched.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,23 +53,25 @@ char *xstrdup(const char *s) {
     return p;
 }
 
+static void vreport(const char *prefix, const char *fmt, va_list ap) {
+    fputs(prefix, stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+}
+
 void slush_die(const char *fmt, ...) {
     va_list ap;
-    fputs("slush: ", stderr);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    vreport("slush: ", fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
     exit(2);
 }
 
 void slush_warn(const char *fmt, ...) {
     va_list ap;
-    fputs("slush: warning: ", stderr);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    vreport("slush: warning: ", fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
 }
 
 void slush_log(const char *file, int line, const char *fmt, ...) {
@@ -146,4 +149,166 @@ uint64_t slush_now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+size_t slush_batch_size(void) {
+    size_t batch = 4096;
+    const char *envb = getenv("SLUSH_BATCH");
+    if (envb != NULL) {
+        long b = strtol(envb, NULL, 10);
+        if (b > 0) batch = (size_t)b;
+    }
+    if (batch > 1000000) batch = 1000000;
+    return batch;
+}
+
+void slush_spawn(pthread_t *t, void *(*fn)(void *), void *arg) {
+    if (pthread_create(t, NULL, fn, arg) != 0) slush_die("pthread_create failed");
+}
+
+static int parse_cpulist(const char *path, cpu_set_t *set) {
+    FILE *f = fopen(path, "r");
+    if (f == NULL) return -1;
+    char line[4096];
+    if (fgets(line, sizeof(line), f) == NULL) { fclose(f); return -1; }
+    fclose(f);
+    CPU_ZERO(set);
+    char *p = line;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == ',') p++;
+        if (*p == '\0') break;
+        char *end = NULL;
+        long a = strtol(p, &end, 10);
+        long b = a;
+        if (*end == '-') { p = end + 1; b = strtol(p, &end, 10); }
+        p = end;
+        for (long i = a; i <= b && i < CPU_SETSIZE; i++) CPU_SET((int)i, set);
+    }
+    return CPU_COUNT(set) > 0 ? 0 : -1;
+}
+
+/* NUMA-aware placement: on multi-node hosts, pin a worker to a CPU of its
+ * node; otherwise spread workers across the online CPUs. */
+void slush_bind_worker(int worker, int nworkers) {
+    (void)nworkers;
+    cpu_set_t set;
+    char path[256];
+    cpu_set_t nodes[16];
+    int nn = 0;
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", i);
+        if (parse_cpulist(path, &nodes[nn]) == 0) nn++;
+        else break;
+    }
+    if (nn > 1) {
+        set = nodes[worker % nn];
+    } else if (parse_cpulist("/sys/devices/system/cpu/online", &set) != 0) {
+        return;
+    }
+    int wanted = nn > 1 ? worker / nn : worker;
+    int seen = 0, chosen = -1;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &set)) continue;
+        if (seen++ == wanted) { chosen = c; break; }
+    }
+    if (chosen >= 0) {
+        CPU_ZERO(&set);
+        CPU_SET(chosen, &set);
+        (void)sched_setaffinity(0, sizeof(set), &set);
+    }
+}
+
+uint8_t *slush_put_varint(uint8_t *p, uint64_t v) {
+    while (v >= 0x80) {
+        *p++ = (uint8_t)((v & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    *p++ = (uint8_t)v;
+    return p;
+}
+
+const uint8_t *slush_get_varint(const uint8_t *p, uint64_t *out) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    for (;;) {
+        uint8_t b = *p++;
+        v |= (uint64_t)(b & 0x7F) << shift;
+        if (!(b & 0x80) || shift >= 63) break;
+        shift += 7;
+    }
+    *out = v;
+    return p;
+}
+
+const uint8_t *slush_get_varint_bounded(const uint8_t *p, const uint8_t *lim, uint64_t *out) {
+    uint64_t v = 0;
+    unsigned shift = 0;
+    while (p < lim) {
+        uint8_t b = *p++;
+        if (shift < 64) v |= (uint64_t)(b & 0x7F) << shift;
+        if ((b & 0x80) == 0) { *out = v; return p; }
+        shift += 7;
+        if (shift >= 70) break;
+    }
+    return NULL;
+}
+
+unsigned slush_varint_bytes(uint64_t v) {
+    unsigned n = 1;
+    while (v >= 0x80) { v >>= 7; n++; }
+    return n;
+}
+
+void slush_radix_sort(void *a, size_t n, size_t elem_bytes, unsigned key_bytes) {
+    if (n < 2) return;
+    uint8_t *tmp = xmalloc(n * elem_bytes);
+    uint8_t *src = a, *dst = tmp;
+    for (unsigned pass = 0; pass < key_bytes; pass++) {
+        size_t count[256] = {0};
+        unsigned shift = pass * 8;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t key = slush_rd64(src + i * elem_bytes);
+            count[(key >> shift) & 0xFF]++;
+        }
+        size_t sum = 0;
+        for (int b = 0; b < 256; b++) {
+            size_t c = count[b];
+            count[b] = sum;
+            sum += c;
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint8_t *e = src + i * elem_bytes;
+            uint64_t key = slush_rd64(e);
+            size_t slot = (key >> shift) & 0xFF;
+            memcpy(dst + count[slot]++ * elem_bytes, e, elem_bytes);
+        }
+        uint8_t *t = src; src = dst; dst = t;
+    }
+    if (src != a) memcpy(a, src, n * elem_bytes);
+    free(tmp);
+}
+
+char *slush_dup_range(const char *s, const char *e) {
+    while (s < e && (*s == ' ' || *s == '\t')) s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+    char *out = xmalloc((size_t)(e - s) + 1);
+    memcpy(out, s, (size_t)(e - s));
+    out[e - s] = '\0';
+    return out;
+}
+
+char *slush_strconcat(const char *a, const char *b) {
+    size_t n = strlen(a), m = strlen(b);
+    char *out = xmalloc(n + m + 1);
+    memcpy(out, a, n);
+    memcpy(out + n, b, m + 1);
+    return out;
+}
+
+char *slush_header_id(const char *name, SlushHeaderFormat fmt) {
+    const char *s = name ? name : "";
+    if (fmt != SLUSH_HEADER_PIPE) return xstrdup(s);
+    const char *bar = strchr(s, '|');
+    if (bar == NULL) return xstrdup(s);
+    return slush_dup_range(s, bar);
 }

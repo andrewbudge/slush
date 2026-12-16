@@ -18,8 +18,6 @@
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
-#define PLSH_VERSION 17u
-
 typedef struct {
     char *id, *accession, *organism;
     uint32_t len;
@@ -31,29 +29,14 @@ typedef struct { uint32_t key, rid; } Post32;
 typedef struct { uint64_t key; uint32_t rid; } Post64;
 
 static void put32(FILE *f, uint32_t v) {
-    unsigned char b[4] = {(unsigned char)v, (unsigned char)(v >> 8),
-                          (unsigned char)(v >> 16), (unsigned char)(v >> 24)};
+    uint8_t b[4];
+    slush_wr32(b, v);
     fwrite(b, 1, 4, f);
 }
 static void put64(FILE *f, uint64_t v) {
-    put32(f, (uint32_t)v);
-    put32(f, (uint32_t)(v >> 32));
-}
-static char *index_suffix(const char *path, const char *suffix) {
-    size_t n = strlen(path), m = strlen(suffix);
-    char *out = xmalloc(n + m + 1);
-    memcpy(out, path, n);
-    memcpy(out + n, suffix, m + 1);
-    return out;
-}
-
-static char *trim(const char *s, const char *e) {
-    while (s < e && (*s == ' ' || *s == '\t')) s++;
-    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
-    char *out = xmalloc((size_t)(e - s) + 1);
-    memcpy(out, s, (size_t)(e - s));
-    out[e - s] = '\0';
-    return out;
+    uint8_t b[8];
+    slush_wr64(b, v);
+    fwrite(b, 1, 8, f);
 }
 
 static char *first_token(const char *header) {
@@ -61,41 +44,33 @@ static char *first_token(const char *header) {
     while (*p == ' ' || *p == '\t') p++;
     const char *s = p;
     while (*p && *p != ' ' && *p != '\t') p++;
-    return trim(s, p);
+    return slush_dup_range(s, p);
 }
 
 static void parse_meta(const char *header, SlushHeaderFormat fmt,
                        char **id, char **acc, char **org) {
-    *id = xstrdup("");
     *acc = xstrdup("");
     *org = xstrdup("");
-    if (fmt != SLUSH_HEADER_PIPE) {
-        XFREE(*id);
-        *id = first_token(header);
-        return;
-    }
-    const char *bar = strchr(header, '|');
+    const char *bar = fmt == SLUSH_HEADER_PIPE ? strchr(header, '|') : NULL;
     if (bar == NULL) {
-        XFREE(*id);
         *id = first_token(header);
         return;
     }
-    XFREE(*id);
-    *id = trim(header, bar);
+    *id = slush_dup_range(header, bar);
     const char *rest = bar + 1;
     const char *p = rest;
     while (*p == ' ' || *p == '\t') p++;
     const char *s = p;
     while (*p && *p != ' ' && *p != '\t') p++;
     XFREE(*acc);
-    *acc = trim(s, p);
+    *acc = slush_dup_range(s, p);
     const char *lb = NULL;
     for (const char *q = rest; *q; q++) if (*q == '[') lb = q;
     if (lb != NULL) {
         size_t rem = strlen(lb);
         if (rem >= 2 && lb[rem - 1] == ']') {
             XFREE(*org);
-            *org = trim(lb + 1, lb + rem - 1);
+            *org = slush_dup_range(lb + 1, lb + rem - 1);
         }
     }
 }
@@ -156,7 +131,7 @@ static int process_index_record(const SlushIndexParams *params,
     parse_meta(header, fmt, &out->id, &out->accession, &out->organism);
     out->len = (uint32_t)nlen;
     out->sketch = xmalloc(slush_sketch_bytes(&params->sketch));
-    slush_sketch(norm, nlen, &params->sketch, out->sketch, NULL);
+    slush_sketch(norm, nlen, &params->sketch, out->sketch);
     out->exact_key = slush_exact_key(norm, nlen, &params->sketch);
     XFREE(norm);
     return IDXREC_KEEP;
@@ -184,85 +159,26 @@ static void *index_worker_main(void *arg) {
 }
 
 static void postcard_str(FILE *f, const char *s) {
+    uint8_t buf[10];
     size_t n = strlen(s);
-    while (n >= 0x80) {
-        fputc((int)((n & 0x7F) | 0x80), f);
-        n >>= 7;
-    }
-    fputc((int)n, f);
-    fwrite(s, 1, strlen(s), f);
+    uint8_t *end = slush_put_varint(buf, n);
+    fwrite(buf, 1, (size_t)(end - buf), f);
+    fwrite(s, 1, n, f);
 }
 
-/* Stable LSD radix sorts. Postings are inserted in ascending ref_id, so a
- * stable key sort yields (key, ref_id) order — identical to Rust's sort.
- * Linear time beats qsort's O(n log n) at GTDB scale. */
-static void radix32(Post32 *a, size_t n) {
-    if (n < 2) return;
-    Post32 *tmp = xmalloc(n * sizeof(Post32));
-    Post32 *src = a, *dst = tmp;
-    for (int pass = 0; pass < 4; pass++) {
-        size_t count[256] = {0};
-        unsigned shift = (unsigned)pass * 8;
-        for (size_t i = 0; i < n; i++) count[(src[i].key >> shift) & 0xFF]++;
-        size_t sum = 0;
-        for (size_t b = 0; b < 256; b++) {
-            size_t c = count[b];
-            count[b] = sum;
-            sum += c;
-        }
-        for (size_t i = 0; i < n; i++) {
-            size_t slot = (src[i].key >> shift) & 0xFF;
-            dst[count[slot]++] = src[i];
-        }
-        Post32 *t = src; src = dst; dst = t;
-    }
-    if (src != a) memcpy(a, src, n * sizeof(Post32));
-    XFREE(tmp);
-}
-
-static void radix64(Post64 *a, size_t n) {
-    if (n < 2) return;
-    Post64 *tmp = xmalloc(n * sizeof(Post64));
-    Post64 *src = a, *dst = tmp;
-    for (int pass = 0; pass < 8; pass++) {
-        size_t count[256] = {0};
-        unsigned shift = (unsigned)pass * 8;
-        for (size_t i = 0; i < n; i++) count[(src[i].key >> shift) & 0xFF]++;
-        size_t sum = 0;
-        for (size_t b = 0; b < 256; b++) {
-            size_t c = count[b];
-            count[b] = sum;
-            sum += c;
-        }
-        for (size_t i = 0; i < n; i++) {
-            size_t slot = (src[i].key >> shift) & 0xFF;
-            dst[count[slot]++] = src[i];
-        }
-        Post64 *t = src; src = dst; dst = t;
-    }
-    if (src != a) memcpy(a, src, n * sizeof(Post64));
-    XFREE(tmp);
-}
-
-static void write_buckets32(FILE *f, const Post32 *p, size_t n, unsigned bits) {
+/* Bucket prefix counts for a key-sorted postings array; the key is the
+ * little-endian value at offset 0 of each element (key_bits wide).
+ * Postings arrive in (key, ref_id) order via slush_radix_sort. */
+static void write_buckets(FILE *f, const void *p, size_t n, size_t elem,
+                          unsigned bits, unsigned key_bits) {
     size_t slots = ((size_t)1 << bits) + 1;
     uint32_t *buckets = xcalloc(slots, sizeof(uint32_t));
+    const uint64_t kmask = key_bits >= 64 ? UINT64_MAX : ((1ULL << key_bits) - 1);
     size_t idx = 0;
     for (size_t slot = 0; slot + 1 < slots; slot++) {
-        while (idx < n && (p[idx].key >> (32 - bits)) < slot) idx++;
-        buckets[slot] = (uint32_t)idx;
-    }
-    buckets[slots - 1] = (uint32_t)n;
-    fwrite(buckets, sizeof(uint32_t), slots, f);
-    XFREE(buckets);
-}
-
-static void write_buckets64(FILE *f, const Post64 *p, size_t n, unsigned bits) {
-    size_t slots = ((size_t)1 << bits) + 1;
-    uint32_t *buckets = xcalloc(slots, sizeof(uint32_t));
-    size_t idx = 0;
-    for (size_t slot = 0; slot + 1 < slots; slot++) {
-        while (idx < n && (p[idx].key >> (64 - bits)) < (uint64_t)slot) idx++;
+        while (idx < n &&
+               ((slush_rd64((const uint8_t *)p + idx * elem) & kmask) >> (key_bits - bits)) < slot)
+            idx++;
         buckets[slot] = (uint32_t)idx;
     }
     buckets[slots - 1] = (uint32_t)n;
@@ -281,12 +197,12 @@ static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
         esc[e++] = *p;
     }
     esc[e] = '\0';
-    char *path = index_suffix(cfg->output, ".meta.json");
+    char *path = slush_strconcat(cfg->output, ".meta.json");
     FILE *f = fopen(path, "wb");
     if (f != NULL) {
         fprintf(f,
                 "{\n  \"format_version\": %u,\n  \"tool\": \"slush\",\n"
-                "  \"tool_version\": \"0.1.0\",\n  \"n_refs\": %llu,\n"
+                "  \"tool_version\": \"" SLUSH_VERSION "\",\n  \"n_refs\": %llu,\n"
                 "  \"params\": {\"kmer\": %d, \"bins\": %d, \"bucket_bits\": %u, "
                 "\"alphabet\": \"%s\", \"canonical\": %s},\n"
                 "  \"components\": {\"index\": \"%s\", \"seqpt\": %s, \"seqs\": %s}\n}\n",
@@ -350,8 +266,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
         if (nworkers > (size_t)cfg->shards) nworkers = (size_t)cfg->shards;
         desired_shards = (size_t)cfg->shards;
     }
-    if (nworkers == 0) nworkers = 1;
-    uint32_t version = PLSH_VERSION; /* v17: compare-only, no fragment tier */
+    /* nworkers >= 1 is guaranteed by slush_resolve_threads. */
 
     size_t floorlen = params.sketch.k > 6 ? (size_t)params.sketch.k : 6;
     size_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
@@ -397,11 +312,8 @@ int slush_cmd_index(const SlushConfig *cfg) {
         atomic_store_explicit(&ctx.next_chunk, 0, memory_order_relaxed);
         size_t nt = nworkers;
         if (nt > ctx.nchunks) nt = ctx.nchunks;
-        if (nt == 0) nt = 1;
-        for (size_t i = 0; i < nt; i++) {
-            if (pthread_create(&tids[i], NULL, index_worker_main, &ctx) != 0)
-                slush_die("pthread_create failed");
-        }
+        for (size_t i = 0; i < nt; i++)
+            slush_spawn(&tids[i], index_worker_main, &ctx);
         for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
 
         for (size_t i = 0; i < nb; i++) {
@@ -453,8 +365,8 @@ int slush_cmd_index(const SlushConfig *cfg) {
 
     size_t tier_bands = slush_tier_bands(&params.sketch);
     size_t stride = slush_sketch_bytes(&params.sketch) + 4;
-    put32(f, 0x48534C50u); /* "PLSH" little-endian */
-    put32(f, version);
+    fwrite(PLSH_MAGIC, 1, 4, f);
+    put32(f, PLSH_VERSION);
     put64(f, n);
     put32(f, (uint32_t)stride);
     put32(f, params.bucket_bits);
@@ -495,14 +407,14 @@ int slush_cmd_index(const SlushConfig *cfg) {
     fwrite(offs, sizeof(uint32_t), n + 1, f);
     XFREE(offs);
 
-    radix32(band, nb);
-    radix64(exact, n);
+    slush_radix_sort(band, nb, sizeof(Post32), 4);
+    slush_radix_sort(exact, n, sizeof(Post64), 8);
     put64(f, (uint64_t)nb * 8);
     for (size_t i = 0; i < nb; i++) { put32(f, band[i].key); put32(f, band[i].rid); }
-    write_buckets32(f, band, nb, params.bucket_bits);
+    write_buckets(f, band, nb, sizeof(Post32), params.bucket_bits, 32);
     XFREE(band);
     for (size_t i = 0; i < n; i++) { put64(f, exact[i].key); put32(f, exact[i].rid); }
-    write_buckets64(f, exact, n, params.bucket_bits);
+    write_buckets(f, exact, n, sizeof(Post64), params.bucket_bits, 64);
     XFREE(exact);
 
     rewind(cold);
@@ -512,7 +424,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     fclose(cold);
     fclose(f);
 
-    write_meta(cfg, &params, n, version);
+    write_meta(cfg, &params, n, PLSH_VERSION);
     LOG("%zu refs indexed (%zu short, %zu invalid)", n, skipped_short, skipped_invalid);
     free_hits(hits, n);
     return 0;

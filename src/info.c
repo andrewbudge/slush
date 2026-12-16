@@ -19,7 +19,6 @@ int slush_cmd_info(const SlushConfig *cfg) {
     if (stat(cfg->index, &st) != 0) slush_die("cannot stat %s", cfg->index);
     const SlushSketchParams *sk = &idx.params.sketch;
     size_t sketch_bytes = slush_sketch_bytes(sk);
-    size_t tier_width = 4;
 
     printf("index:\t%s\n", cfg->index);
     printf("format:\tv%u\n", idx.version);
@@ -29,7 +28,7 @@ int slush_cmd_info(const SlushConfig *cfg) {
     printf("alphabet:\t%s\n", sk->alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide");
     printf("canonical:\t%s\n", sk->canonical ? "true" : "false");
     printf("bins:\t%d (%zu bytes/ref)\n", sk->bins, sketch_bytes);
-    printf("bands:\t%zux%zu\n", slush_tier_bands(sk), tier_width);
+    printf("bands:\t%zux4\n", slush_tier_bands(sk));
     printf("bucket_bits:\t%u\n", idx.params.bucket_bits);
     printf("bucket_slots_per_table:\t%zu\n", ((size_t)1 << idx.params.bucket_bits) + 1);
     printf("hot_stride:\t%zu\n", idx.stride);

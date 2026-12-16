@@ -100,14 +100,6 @@ static void resolve_db_params(const SlushConfig *cfg, DbParams *p) {
     if (p->alphabet == SLUSH_ALPHA_NUCLEOTIDE && p->k > 31) slush_die("k too large");
 }
 
-/* splitmix64 finalizer (same constants as sketch.c's mix). */
-static uint64_t mix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
 static int nt_code(uint8_t b) {
     switch (b) {
         case 'A': return 0;
@@ -164,7 +156,7 @@ static size_t minimizer_emits(const uint8_t *seq, size_t len, const DbParams *p,
     size_t dq_head = 0, dq_count = 0;
     SeedEmit *emits = NULL;
     size_t nout = 0, cap = 0;
-    /* Rolling nt k-mer state (canonical code + mix64 hash). */
+    /* Rolling nt k-mer state (canonical code + slush_mix64 hash). */
     const int is_nt = p->alphabet == SLUSH_ALPHA_NUCLEOTIDE;
     uint64_t mask = 0, fwd = 0, rc = 0;
     size_t run = 0, scan_i = 0;
@@ -183,7 +175,7 @@ static size_t minimizer_emits(const uint8_t *seq, size_t len, const DbParams *p,
                     rc = (rc >> 2) | ((uint64_t)(3 - c) << (2 * (p->k - 1)));
                     if (++run >= (size_t)p->k) {
                         code = p->canonical && rc < fwd ? rc : fwd;
-                        hash = mix64(code);
+                        hash = slush_mix64(code);
                     }
                 }
             } else {
@@ -224,30 +216,8 @@ static size_t minimizer_emits(const uint8_t *seq, size_t len, const DbParams *p,
     return nout;
 }
 
-static uint32_t get_u32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-static uint64_t get_u64(const uint8_t *p) {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
-    return v;
-}
-
-/* Header-format-aware id extraction (mirrors search.c's query_id). */
-static char *db_id(const char *name, SlushHeaderFormat fmt) {
-    const char *s = name ? name : "";
-    if (fmt == SLUSH_HEADER_TOKEN) return xstrdup(s);
-    const char *bar = strchr(s, '|');
-    if (bar == NULL) return xstrdup(s);
-    while (s < bar && (*s == ' ' || *s == '\t')) s++;
-    const char *end = bar;
-    while (end > s && (end[-1] == ' ' || end[-1] == '\t')) end--;
-    char *out = xmalloc((size_t)(end - s) + 1);
-    memcpy(out, s, (size_t)(end - s));
-    out[end - s] = '\0';
-    return out;
-}
+/* Little-endian header/meta accessors are slush_rd32/slush_rd64 and
+ * slush_wr32/slush_wr64 from util.h; header ids are slush_header_id. */
 
 int slush_db_is_db_path(const char *path) {
     size_t n = strlen(path);
@@ -273,14 +243,6 @@ int slush_db_is_db_path(const char *path) {
  * stop-seeds are capped at 256 sampled occurrences per key, and the
  * sorted entries stream into the final seeds section. Peak RAM is
  * O(batch + largest partition), not O(input). */
-static void store32le(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
-static void store64le(uint8_t *p, uint64_t v) {
-    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
-}
-
 static unsigned db_pack_bits(SlushAlphabet alpha) {
     /* Nominal symbol width: nt records encode 2-bit ACGT + exceptions. */
     return alpha == SLUSH_ALPHA_NUCLEOTIDE ? 2 : 5;
@@ -335,10 +297,10 @@ static uint64_t entry_field(uint64_t lo, uint64_t hi, unsigned off,
 static RefMeta get_ref_meta(const Db *db, uint32_t rid) {
     const uint8_t *p = db->map + db->meta_off + (size_t)rid * 24;
     RefMeta m;
-    m.id_off = get_u64(p);
-    m.seq_off = get_u64(p + 8);
-    m.id_len = get_u32(p + 16);
-    m.seq_len = get_u32(p + 20);
+    m.id_off = slush_rd64(p);
+    m.seq_off = slush_rd64(p + 8);
+    m.id_len = slush_rd32(p + 16);
+    m.seq_len = slush_rd32(p + 20);
     return m;
 }
 
@@ -388,41 +350,16 @@ static uint64_t pack_symbol(uint8_t b, SlushAlphabet alpha) {
     return 26; /* '*' (and anything unexpected) */
 }
 
-static unsigned varint_bytes(uint64_t v) {
-    unsigned n = 1;
-    while (v >= 0x80) { v >>= 7; n++; }
-    return n;
-}
-
-static uint8_t *put_varint(uint8_t *p, uint64_t v) {
-    while (v >= 0x80) {
-        *p++ = (uint8_t)((v & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    *p++ = (uint8_t)v;
-    return p;
-}
-
-static const uint8_t *get_varint(const uint8_t *p, uint64_t *out) {
-    uint64_t v = 0;
-    unsigned shift = 0;
-    for (;;) {
-        uint8_t b = *p++;
-        v |= (uint64_t)(b & 0x7F) << shift;
-        if (!(b & 0x80) || shift >= 63) break;
-        shift += 7;
-    }
-    *out = v;
-    return p;
-}
-
 static size_t pack_fixed(const uint8_t *norm, size_t len, SlushAlphabet alpha,
                          unsigned bits, uint8_t *out) {
     uint64_t buf = 0;
     int filled = 0;
     size_t o = 0;
+    const uint64_t smask = (1ULL << bits) - 1;
     for (size_t i = 0; i < len; i++) {
-        buf |= pack_symbol(norm[i], alpha) << filled;
+        /* Mask to the field width: nt 2-bit packing maps ambiguous
+         * symbols (4) to 0, matching the exception-list encoding. */
+        buf |= (pack_symbol(norm[i], alpha) & smask) << filled;
         filled += (int)bits;
         if (filled >= 8) {
             out[o++] = (uint8_t)buf;
@@ -472,14 +409,14 @@ static uint8_t *pack_seq_nt(const uint8_t *norm, size_t len, size_t *out_len) {
     for (size_t i = 0; i < len; i++) {
         if (pack_symbol(norm[i], SLUSH_ALPHA_NUCLEOTIDE) > 3) {
             uint64_t delta = (uint64_t)((int64_t)i - prev - 1);
-            exc_bytes += varint_bytes(delta);
+            exc_bytes += slush_varint_bytes(delta);
             prev = (int64_t)i;
             count++;
         }
     }
     const size_t base2 = (len * 2 + 7) / 8;
     const size_t base3 = (len * 3 + 7) / 8;
-    const size_t count_var = count < 254 ? 0 : varint_bytes(count);
+    const size_t count_var = count < 254 ? 0 : slush_varint_bytes(count);
     const size_t size2 = 1 + count_var + base2 + exc_bytes;
     const size_t size3 = 1 + base3;
     if (size2 > size3) {
@@ -492,30 +429,20 @@ static uint8_t *pack_seq_nt(const uint8_t *norm, size_t len, size_t *out_len) {
     uint8_t *out = xcalloc(size2 ? size2 : 1, 1);
     uint8_t *p = out;
     *p++ = count < 254 ? (uint8_t)count : 254;
-    if (count >= 254) p = put_varint(p, count);
+    if (count >= 254) p = slush_put_varint(p, count);
     uint8_t *body = p;
+    /* Body is plain 2-bit packing (ambiguous -> 0 via the field mask
+     * in pack_fixed); the exception deltas follow it. */
+    (void)pack_fixed(norm, len, SLUSH_ALPHA_NUCLEOTIDE, 2, body);
     p = body + base2;
-    uint64_t buf = 0;
-    int filled = 0;
-    size_t o = 0;
     prev = -1;
     for (size_t i = 0; i < len; i++) {
-        uint64_t sym = pack_symbol(norm[i], SLUSH_ALPHA_NUCLEOTIDE);
-        if (sym > 3) {
-            sym = 0;
+        if (pack_symbol(norm[i], SLUSH_ALPHA_NUCLEOTIDE) > 3) {
             uint64_t delta = (uint64_t)((int64_t)i - prev - 1);
-            p = put_varint(p, delta);
+            p = slush_put_varint(p, delta);
             prev = (int64_t)i;
         }
-        buf |= sym << filled;
-        filled += 2;
-        if (filled >= 8) {
-            body[o++] = (uint8_t)buf;
-            buf >>= 8;
-            filled -= 8;
-        }
     }
-    if (filled) body[o++] = (uint8_t)buf;
     *out_len = (size_t)(p - out);
     return out;
 }
@@ -537,25 +464,14 @@ static void unpack_seq_nt(const uint8_t *packed, size_t len, uint8_t *out) {
         return;
     }
     uint64_t count = mode;
-    if (mode == 254) p = get_varint(p, &count);
+    if (mode == 254) p = slush_get_varint(p, &count);
     const uint8_t *body = p;
-    uint64_t buf = 0;
-    int avail = 0;
-    size_t pi = 0;
-    for (size_t i = 0; i < len; i++) {
-        while (avail < 2) {
-            buf |= (uint64_t)body[pi++] << avail;
-            avail += 8;
-        }
-        out[i] = (uint8_t)"ACGT"[buf & 3];
-        buf >>= 2;
-        avail -= 2;
-    }
+    unpack_fixed(body, len, SLUSH_ALPHA_NUCLEOTIDE, 2, out);
     const uint8_t *ep = body + (len * 2 + 7) / 8;
     int64_t prev = -1;
     for (uint64_t e = 0; e < count; e++) {
         uint64_t delta = 0;
-        ep = get_varint(ep, &delta);
+        ep = slush_get_varint(ep, &delta);
         int64_t pos = prev + 1 + (int64_t)delta;
         if (pos >= 0 && (size_t)pos < len) out[pos] = (uint8_t)'N';
         prev = pos;
@@ -574,11 +490,7 @@ static void unpack_seq(const uint8_t *packed, size_t len, SlushAlphabet alpha,
 /* Unlinked temp file on the output filesystem (never /tmp, which may
  * be a small tmpfs), for meta/ids spools and seed partitions. */
 static FILE *temp_spool(const char *output, size_t bufsize) {
-    const char *suffix = ".createdbXXXXXX";
-    size_t n = strlen(output), m = strlen(suffix);
-    char *tmpl = xmalloc(n + m + 1);
-    memcpy(tmpl, output, n);
-    memcpy(tmpl + n, suffix, m + 1);
+    char *tmpl = slush_strconcat(output, ".createdbXXXXXX");
     int fd = mkstemp(tmpl);
     if (fd < 0) slush_die("cannot create temp spool next to %s", output);
     unlink(tmpl);
@@ -591,31 +503,8 @@ static FILE *temp_spool(const char *output, size_t bufsize) {
 
 typedef struct { uint64_t key; uint32_t rid; uint32_t pos; } SortSeed;
 
-/* Stable LSD radix sort by key. Entries arrive in (rid,pos) order, so
- * stability yields the required (key,rid,pos) total order. */
-static void radix_sort_seeds(SortSeed *a, size_t n, int key_bytes) {
-    if (n < 2) return;
-    SortSeed *tmp = xmalloc(n * sizeof(SortSeed));
-    SortSeed *src = a, *dst = tmp;
-    for (int pass = 0; pass < key_bytes; pass++) {
-        size_t count[256] = {0};
-        unsigned shift = (unsigned)pass * 8;
-        for (size_t i = 0; i < n; i++) count[(src[i].key >> shift) & 0xFF]++;
-        size_t sum = 0;
-        for (int b = 0; b < 256; b++) {
-            size_t c = count[b];
-            count[b] = sum;
-            sum += c;
-        }
-        for (size_t i = 0; i < n; i++) {
-            size_t slot = (src[i].key >> shift) & 0xFF;
-            dst[count[slot]++] = src[i];
-        }
-        SortSeed *t = src; src = dst; dst = t;
-    }
-    if (src != a) memcpy(a, src, n * sizeof(SortSeed));
-    XFREE(tmp);
-}
+/* Seed sorting uses slush_radix_sort (util.h): entries arrive in
+ * (rid,pos) order, so stability yields (key,rid,pos). */
 
 static void copy_spool(FILE *in, FILE *out, const char *what) {
     uint8_t *buf = xmalloc(1 << 20);
@@ -695,7 +584,7 @@ static void *db_create_worker_main(void *arg) {
                 r->status = DBREC_INVALID;
                 continue;
             }
-            r->id = db_id(in->name, ctx->header_format);
+            r->id = slush_header_id(in->name, ctx->header_format);
             r->id_len = strlen(r->id);
             r->packed = pack_seq(norm, nlen, ctx->alpha, ctx->pack_bits,
                                  &r->packed_len);
@@ -726,7 +615,6 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     const unsigned temp_entry_bytes = code_mode ? 12 : 16;
     const unsigned pack_bits = db_pack_bits(p.alphabet);
     size_t nworkers = (size_t)slush_resolve_threads(cfg);
-    if (nworkers == 0) nworkers = 1;
 
     FILE *out = fopen(cfg->output, "wb+");
     if (out == NULL) slush_die("cannot create %s", cfg->output);
@@ -791,11 +679,8 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
         atomic_store_explicit(&ctx.next_chunk, 0, memory_order_relaxed);
         size_t nt = nworkers;
         if (nt > ctx.nchunks) nt = ctx.nchunks;
-        if (nt == 0) nt = 1;
-        for (size_t i = 0; i < nt; i++) {
-            if (pthread_create(&tids[i], NULL, db_create_worker_main, &ctx) != 0)
-                slush_die("pthread_create failed");
-        }
+        for (size_t i = 0; i < nt; i++)
+            slush_spawn(&tids[i], db_create_worker_main, &ctx);
         for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
 
         for (size_t i = 0; i < nb; i++) {
@@ -820,10 +705,10 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                         slush_die("write failed");
                     meta_len = 0;
                 }
-                store64le(meta_buf + meta_len, id_off);
-                store64le(meta_buf + meta_len + 8, seq_off);
-                store32le(meta_buf + meta_len + 16, (uint32_t)r->id_len);
-                store32le(meta_buf + meta_len + 20, r->seq_len);
+                slush_wr64(meta_buf + meta_len, id_off);
+                slush_wr64(meta_buf + meta_len + 8, seq_off);
+                slush_wr32(meta_buf + meta_len + 16, (uint32_t)r->id_len);
+                slush_wr32(meta_buf + meta_len + 20, r->seq_len);
                 meta_len += 24;
                 if (r->nemits && r->emits[r->nemits - 1].pos > max_pos)
                     max_pos = r->emits[r->nemits - 1].pos; /* emits are pos-ordered */
@@ -840,13 +725,13 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                     }
                     uint8_t *slot = spart->buf + spart->len;
                     if (code_mode) {
-                        store32le(slot, (uint32_t)sk);
-                        store32le(slot + 4, rid);
-                        store32le(slot + 8, r->emits[e].pos);
+                        slush_wr32(slot, (uint32_t)sk);
+                        slush_wr32(slot + 4, rid);
+                        slush_wr32(slot + 8, r->emits[e].pos);
                     } else {
-                        store64le(slot, sk);
-                        store32le(slot + 8, rid);
-                        store32le(slot + 12, r->emits[e].pos);
+                        slush_wr64(slot, sk);
+                        slush_wr32(slot + 8, rid);
+                        slush_wr32(slot + 12, r->emits[e].pos);
                     }
                     spart->len += temp_entry_bytes;
                     total_seeds++;
@@ -934,18 +819,18 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                     const uint8_t *q = rawbuf + t * temp_entry_bytes;
                     SortSeed *e = &a[done + t];
                     if (code_mode) {
-                        e->key = get_u32(q);
-                        e->rid = get_u32(q + 4);
-                        e->pos = get_u32(q + 8);
+                        e->key = slush_rd32(q);
+                        e->rid = slush_rd32(q + 4);
+                        e->pos = slush_rd32(q + 8);
                     } else {
-                        e->key = get_u64(q);
-                        e->rid = get_u32(q + 8);
-                        e->pos = get_u32(q + 12);
+                        e->key = slush_rd64(q);
+                        e->rid = slush_rd32(q + 8);
+                        e->pos = slush_rd32(q + 12);
                     }
                 }
                 done += chunk;
             }
-            radix_sort_seeds(a, nent, code_mode ? 4 : 8);
+            slush_radix_sort(a, nent, sizeof(SortSeed), code_mode ? 4 : 8);
             /* Cap stop-seeds at DB_STOP_CAP evenly sampled occurrences
              * per key (dropping the key entirely, as v1 did, loses all
              * signal for conserved k-mers at large scale; sampling
@@ -1016,7 +901,7 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                 if (fwrite(bb, 1, bl, out) != bl) slush_die("write failed");
                 bl = 0;
             }
-            store64le(bb + bl, buckets[i]);
+            slush_wr64(bb + bl, buckets[i]);
             bl += 8;
         }
         if (bl && fwrite(bb, 1, bl, out) != bl) slush_die("write failed");
@@ -1036,28 +921,28 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     {
         uint8_t hdr[DB_HEADER] = {0};
         memcpy(hdr, DB_MAGIC, 8);
-        store32le(hdr + 8, DB_VERSION);
-        store32le(hdr + 12, (uint32_t)p.alphabet);
-        store32le(hdr + 16, (uint32_t)p.k);
-        store32le(hdr + 20, (uint32_t)p.w);
-        store32le(hdr + 24, (uint32_t)p.canonical);
-        store32le(hdr + 28, db_bits);
-        store32le(hdr + 32, pack_bits);
-        store32le(hdr + 36, entry_bytes);
-        store32le(hdr + 40, (uint32_t)key_bits);
-        store32le(hdr + 44, code_mode ? 1 : 0);
-        store64le(hdr + 48, nrefs);
-        store64le(hdr + 56, final_seeds);
-        store64le(hdr + 64, seqs_off);
-        store64le(hdr + 72, seeds_off);
-        store64le(hdr + 80, buckets_off);
-        store64le(hdr + 88, meta_off);
-        store64le(hdr + 96, ids_off);
-        store64le(hdr + 104, total);
-        store32le(hdr + 112, entry_bits);
-        store32le(hdr + 116, rid_bits);
-        store32le(hdr + 120, pos_bits);
-        store32le(hdr + 124, suffix_bits);
+        slush_wr32(hdr + 8, DB_VERSION);
+        slush_wr32(hdr + 12, (uint32_t)p.alphabet);
+        slush_wr32(hdr + 16, (uint32_t)p.k);
+        slush_wr32(hdr + 20, (uint32_t)p.w);
+        slush_wr32(hdr + 24, (uint32_t)p.canonical);
+        slush_wr32(hdr + 28, db_bits);
+        slush_wr32(hdr + 32, pack_bits);
+        slush_wr32(hdr + 36, entry_bytes);
+        slush_wr32(hdr + 40, (uint32_t)key_bits);
+        slush_wr32(hdr + 44, code_mode ? 1 : 0);
+        slush_wr64(hdr + 48, nrefs);
+        slush_wr64(hdr + 56, final_seeds);
+        slush_wr64(hdr + 64, seqs_off);
+        slush_wr64(hdr + 72, seeds_off);
+        slush_wr64(hdr + 80, buckets_off);
+        slush_wr64(hdr + 88, meta_off);
+        slush_wr64(hdr + 96, ids_off);
+        slush_wr64(hdr + 104, total);
+        slush_wr32(hdr + 112, entry_bits);
+        slush_wr32(hdr + 116, rid_bits);
+        slush_wr32(hdr + 120, pos_bits);
+        slush_wr32(hdr + 124, suffix_bits);
         if (fseek(out, 0, SEEK_SET) != 0) slush_die("header seek failed");
         if (fwrite(hdr, 1, DB_HEADER, out) != DB_HEADER)
             slush_die("write failed");
@@ -1078,28 +963,28 @@ static void db_load(Db *db, const char *path) {
     db->map = mmap(NULL, db->map_len, PROT_READ, MAP_PRIVATE, db->fd, 0);
     if (db->map == MAP_FAILED) slush_die("cannot mmap %s", path);
     if (db->map_len < DB_HEADER || memcmp(db->map, DB_MAGIC, 8) != 0
-        || get_u32(db->map + 8) != DB_VERSION)
+        || slush_rd32(db->map + 8) != DB_VERSION)
         slush_die("%s is not a .slshdb v4 database (re-create it with createdb)", path);
-    db->p.alphabet = (SlushAlphabet)get_u32(db->map + 12);
-    db->p.k = (int)get_u32(db->map + 16);
-    db->p.w = (int)get_u32(db->map + 20);
-    db->p.canonical = (int)get_u32(db->map + 24);
-    db->bucket_bits = get_u32(db->map + 28);
-    db->pack_bits = get_u32(db->map + 32);
-    db->entry_bytes = get_u32(db->map + 36);
-    db->key_bits = (int)get_u32(db->map + 40);
-    db->code_mode = (int)get_u32(db->map + 44);
-    db->nrefs = get_u64(db->map + 48);
-    db->nseeds = get_u64(db->map + 56);
-    db->seqs_off = get_u64(db->map + 64);
-    db->seeds_off = get_u64(db->map + 72);
-    db->buckets_off = get_u64(db->map + 80);
-    db->meta_off = get_u64(db->map + 88);
-    db->ids_off = get_u64(db->map + 96);
-    db->entry_bits = get_u32(db->map + 112);
-    db->rid_bits = get_u32(db->map + 116);
-    db->pos_bits = get_u32(db->map + 120);
-    db->suffix_bits = get_u32(db->map + 124);
+    db->p.alphabet = (SlushAlphabet)slush_rd32(db->map + 12);
+    db->p.k = (int)slush_rd32(db->map + 16);
+    db->p.w = (int)slush_rd32(db->map + 20);
+    db->p.canonical = (int)slush_rd32(db->map + 24);
+    db->bucket_bits = slush_rd32(db->map + 28);
+    db->pack_bits = slush_rd32(db->map + 32);
+    db->entry_bytes = slush_rd32(db->map + 36);
+    db->key_bits = (int)slush_rd32(db->map + 40);
+    db->code_mode = (int)slush_rd32(db->map + 44);
+    db->nrefs = slush_rd64(db->map + 48);
+    db->nseeds = slush_rd64(db->map + 56);
+    db->seqs_off = slush_rd64(db->map + 64);
+    db->seeds_off = slush_rd64(db->map + 72);
+    db->buckets_off = slush_rd64(db->map + 80);
+    db->meta_off = slush_rd64(db->map + 88);
+    db->ids_off = slush_rd64(db->map + 96);
+    db->entry_bits = slush_rd32(db->map + 112);
+    db->rid_bits = slush_rd32(db->map + 116);
+    db->pos_bits = slush_rd32(db->map + 120);
+    db->suffix_bits = slush_rd32(db->map + 124);
     {
         unsigned expected_suffix = db->code_mode
             ? (db->bucket_bits <= (unsigned)db->key_bits
@@ -1131,8 +1016,7 @@ typedef struct {
  * qpos-tpos, or anti-diagonal qpos+tpos for reverse-strand matches —
  * canonical seeds from a revcomp query share an anti-diagonal, not a
  * diagonal) is applied during DP chaining, not sorting. */
-static int cmp_hit_r(const void *a, const void *b, void *arg) {
-    (void)arg;
+static int cmp_hit(const void *a, const void *b) {
     const Hit *x = a, *y = b;
     if (x->rid != y->rid) return x->rid < y->rid ? -1 : 1;
     if (x->qpos != y->qpos) return x->qpos < y->qpos ? -1 : 1;
@@ -1181,6 +1065,40 @@ static int cmp_dbhit(const void *a, const void *b) {
     return 0;
 }
 
+/* Two-tier hit classification shared by the gg2, extz and scalar
+ * confirm paths: 'A' at >=80% ref coverage, 'F' at >=40%, else 0. */
+static char db_classify(double pi, double tc, double gate) {
+    if (pi + 1e-12 < gate) return 0;
+    if (tc >= 80.0) return 'A';
+    if (tc >= 40.0) return 'F';
+    return 0;
+}
+
+/* Forward-strand remap: slice-local 1-based coords -> full coords. */
+static void db_remap_fwd(SlushAlignment *a, size_t qs, size_t ts) {
+    a->qstart += qs; a->qend += qs;
+    a->sstart += ts; a->send += ts;
+}
+
+/* Reverse-strand remap: the query slice was reverse-complemented, so
+ * query coords mirror within the slice (slice starts at qs, length
+ * slice_len); target coords just shift by ts. */
+static void db_remap_rc(SlushAlignment *a, size_t qs, size_t slice_len, size_t ts) {
+    size_t q1 = a->qstart, q2 = a->qend;
+    a->qstart = qs + (slice_len - q2 + 1);
+    a->qend = qs + (slice_len - q1 + 1);
+    a->sstart += ts;
+    a->send += ts;
+}
+
+/* Clamped slice [lo-pad_lo, hi_excl+pad_hi) within [0, len). */
+static void db_slice(size_t lo, size_t hi_excl, size_t pad_lo, size_t pad_hi,
+                     size_t len, size_t *s, size_t *e) {
+    *s = lo > pad_lo ? lo - pad_lo : 0;
+    size_t e0 = hi_excl + pad_hi;
+    *e = e0 < len ? e0 : len;
+}
+
 static void db_emit(FILE *out, char status, const char *qid, const Db *db,
                     uint32_t rid, size_t qlen, const SlushAlignment *a, size_t rlen) {
     RefMeta m = get_ref_meta(db, rid);
@@ -1207,9 +1125,9 @@ typedef struct {
 typedef struct {
     const Db *db;
     const SlushConfig *cfg;
-    unsigned bucket_bits;
     const DbQuery *batch;
     size_t first, last;
+    int worker, nworkers;
     FILE *mem;
     char *buf;
     size_t buflen;
@@ -1247,9 +1165,9 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         uint64_t lookup = db->code_mode ? (uint64_t)(uint32_t)emits[i].code
                                         : emits[i].hash;
         size_t pref = db_seed_prefix(lookup, db->code_mode, db->key_bits,
-                                     w->bucket_bits);
-        size_t lo = (size_t)get_u64(db->map + db->buckets_off + pref * 8);
-        size_t hi = (size_t)get_u64(db->map + db->buckets_off + (pref + 1) * 8);
+                                     db->bucket_bits);
+        size_t lo = (size_t)slush_rd64(db->map + db->buckets_off + pref * 8);
+        size_t hi = (size_t)slush_rd64(db->map + db->buckets_off + (pref + 1) * 8);
         for (size_t e = lo; e < hi; e++) {
             uint64_t skey;
             uint32_t srid, spos;
@@ -1283,8 +1201,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         int32_t *dp = xmalloc(nhits_q * sizeof(int32_t));
         int32_t *prev = xmalloc(nhits_q * sizeof(int32_t));
         for (int pass = 0; pass < npasses; pass++) {
-            int anti = pass;
-            qsort_r(w->hits, nhits_q, sizeof(Hit), cmp_hit_r, &anti);
+            qsort(w->hits, nhits_q, sizeof(Hit), cmp_hit);
             size_t run_start = 0;
             for (size_t i = 0; i < nhits_q; i++) {
                 if (i > run_start && w->hits[i].rid != w->hits[run_start].rid) {
@@ -1364,7 +1281,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
     size_t topk = cfg->topk > 0 ? (size_t)cfg->topk : 5;
     size_t min_hits = qlen >= (size_t)(4 * db->p.k) ? 2 : 1;
     DbHit *passing = xmalloc((topk ? topk : 1) * sizeof(DbHit));
-    size_t n_pass = 0, n_cand = 0;
+    size_t n_pass = 0;
     /* Orientation handling: each rid yields up to two groups (forward
      * and anti-diagonal). A rid is only done once an orientation
      * produces a passing hit — a failed forward chain (spurious hits
@@ -1410,12 +1327,11 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         {
             /* Small margin beyond the seed span: alignments usually
              * extend a few bases past the first/last minimizer. */
-            size_t qs0 = w->groups[g].q_lo > 32 ? w->groups[g].q_lo - 32 : 0;
-            size_t qe0 = w->groups[g].q_hi + (size_t)db->p.k + 32;
-            size_t ts0 = w->groups[g].t_lo > 32 ? w->groups[g].t_lo - 32 : 0;
-            size_t te0 = w->groups[g].t_hi + (size_t)db->p.k + 32;
-            if (qe0 > qlen) qe0 = qlen;
-            if (te0 > rlen) te0 = rlen;
+            size_t qs0, qe0, ts0, te0;
+            db_slice(w->groups[g].q_lo, w->groups[g].q_hi + (size_t)db->p.k,
+                     32, 32, qlen, &qs0, &qe0);
+            db_slice(w->groups[g].t_lo, w->groups[g].t_hi + (size_t)db->p.k,
+                     32, 32, rlen, &ts0, &te0);
             SlushAlignment aln;
             int have = 0;
             if (qe0 > qs0 && te0 > ts0) {
@@ -1447,21 +1363,14 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                         int band = (int)(ql > tl ? ql - tl : tl - ql) + 128;
                         if (ql > 0 && tl > 0 &&
                             slush_align_gg2_band(qq, ql, tt, tl, db->p.alphabet, band, &aln) == 1) {
-                            size_t qs1 = aln.qstart + trim_q, qe1 = aln.qend + trim_q;
-                            aln.qstart = qs0 + (qlen_s - qe1 + 1);
-                            aln.qend = qs0 + (qlen_s - qs1 + 1);
-                            aln.sstart += ts0 + trim_t;
-                            aln.send += ts0 + trim_t;
+                            aln.qstart += trim_q; aln.qend += trim_q;
+                            db_remap_rc(&aln, qs0, qlen_s, ts0 + trim_t);
                             have = 1;
                         }
                     }
-                    if (!have && slush_align_gg2(w->rcbuf, qlen_s, rseq + ts0, tlen_s,
-                                                 db->p.alphabet, &aln) == 1) {
-                        size_t qs1 = aln.qstart, qe1 = aln.qend;
-                        aln.qstart = qs0 + (qlen_s - qe1 + 1);
-                        aln.qend = qs0 + (qlen_s - qs1 + 1);
-                        aln.sstart += ts0;
-                        aln.send += ts0;
+                    if (!have && slush_align_gg2_band(w->rcbuf, qlen_s, rseq + ts0, tlen_s,
+                                                 db->p.alphabet, -1, &aln) == 1) {
+                        db_remap_rc(&aln, qs0, qlen_s, ts0);
                         have = 1;
                     }
                 } else if (slush_align_gg2_band(norm + qs0, qlen_s, rseq + ts0, te0 - ts0,
@@ -1469,10 +1378,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                                               (int)(qlen_s > (te0 - ts0) ? qlen_s - (te0 - ts0)
                                                                           : (te0 - ts0) - qlen_s) + 128,
                                               &aln) == 1) {
-                    aln.qstart += qs0;
-                    aln.qend += qs0;
-                    aln.sstart += ts0;
-                    aln.send += ts0;
+                    db_remap_fwd(&aln, qs0, ts0);
                     have = 1;
                 }
             }
@@ -1486,11 +1392,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                  * go through the anchor-extension confirm below, which
                  * ends at the true alignment boundary. */
                 double tight_gate = min_pident > 80.0 ? min_pident : 80.0;
-                char status = 0;
-                if (pi + 1e-12 >= tight_gate) {
-                    if (tc >= 80.0) status = 'A';
-                    else if (tc >= 40.0) status = 'F';
-                }
+                char status = db_classify(pi, tc, tight_gate);
                 if (status != 0) {
                     /* Tight-slice underestimate: a passing tcov here is
                      * a true pass (slice coverage <= full coverage). */
@@ -1509,15 +1411,12 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                     continue;
             }
         }
-        const int64_t margin = 128 + db->p.k;
-        int64_t qs = (int64_t)w->groups[g].q_lo - margin;
-        int64_t ts = (int64_t)w->groups[g].t_lo - margin;
-        if (qs < 0) qs = 0;
-        if (ts < 0) ts = 0;
-        int64_t qe = (int64_t)w->groups[g].q_hi + db->p.k + margin;
-        int64_t te = (int64_t)w->groups[g].t_hi + db->p.k + margin;
-        if (qe > (int64_t)qlen) qe = (int64_t)qlen;
-        if (te > (int64_t)rlen) te = (int64_t)rlen;
+        const size_t margin = 128 + (size_t)db->p.k;
+        size_t qs, qe, ts, te;
+        db_slice(w->groups[g].q_lo, w->groups[g].q_hi + (size_t)db->p.k,
+                 margin, margin, qlen, &qs, &qe);
+        db_slice(w->groups[g].t_lo, w->groups[g].t_hi + (size_t)db->p.k,
+                 margin, margin, rlen, &ts, &te);
         if (qe <= qs || te <= ts) continue;
         /* Anchor-extension confirm (ksw2 extz2, SIMD): extends both
          * directions from the chain's anchor seed over the margin
@@ -1527,34 +1426,27 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         {
             SlushAlignment xaln;
             int have_ext = 0;
-            size_t aq = (size_t)((int64_t)w->groups[g].a_q - qs);
-            size_t at = (size_t)((int64_t)w->groups[g].a_t - ts);
+            size_t aq = w->groups[g].a_q - qs;
+            size_t at = w->groups[g].a_t - ts;
             if (w->groups[g].anti) {
-                size_t L = (size_t)(qe - qs);
+                size_t L = qe - qs;
                 if (L > w->rc_cap) {
                     w->rcbuf = xrealloc(w->rcbuf, L);
                     w->rc_cap = L;
                 }
                 slush_revcomp(norm + qs, L, w->rcbuf);
                 size_t aq_rc = L - aq - (size_t)db->p.k;
-                if (slush_align_anchor_extend(w->rcbuf, L, rseq + ts, (size_t)(te - ts),
+                if (slush_align_anchor_extend(w->rcbuf, L, rseq + ts, te - ts,
                                               db->p.alphabet, aq_rc, at,
                                               (size_t)db->p.k, 128, &xaln) == 1) {
-                    size_t qs1 = xaln.qstart, qe1 = xaln.qend;
-                    xaln.qstart = (size_t)qs + (L - qe1 + 1);
-                    xaln.qend = (size_t)qs + (L - qs1 + 1);
-                    xaln.sstart += (size_t)ts;
-                    xaln.send += (size_t)ts;
+                    db_remap_rc(&xaln, qs, L, ts);
                     have_ext = 1;
                 }
-            } else if (slush_align_anchor_extend(norm + qs, (size_t)(qe - qs),
-                                                 rseq + ts, (size_t)(te - ts),
+            } else if (slush_align_anchor_extend(norm + qs, qe - qs,
+                                                 rseq + ts, te - ts,
                                                  db->p.alphabet, aq, at,
                                                  (size_t)db->p.k, 128, &xaln) == 1) {
-                xaln.qstart += (size_t)qs;
-                xaln.qend += (size_t)qs;
-                xaln.sstart += (size_t)ts;
-                xaln.send += (size_t)ts;
+                db_remap_fwd(&xaln, qs, ts);
                 have_ext = 1;
             }
             if (have_ext) {
@@ -1570,11 +1462,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
             if (have_ext) {
                 double pi = slush_aln_pident(&xaln);
                 double tc = slush_aln_tcov(&xaln, rlen);
-                char status = 0;
-                if (pi + 1e-12 >= min_pident) {
-                    if (tc >= 80.0) status = 'A';
-                    else if (tc >= 40.0) status = 'F';
-                }
+                char status = db_classify(pi, tc, min_pident);
                 if (status != 0) {
                     passing[n_pass].status = status;
                     passing[n_pass].rid = rid;
@@ -1591,20 +1479,13 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
             }
         }
         SlushAlignment aln;
-        if (slush_align(norm + qs, (size_t)(qe - qs), rseq + ts, (size_t)(te - ts),
+        if (slush_align(norm + qs, qe - qs, rseq + ts, te - ts,
                         db->p.alphabet, SLUSH_ALIGN_LOCAL, &aln) != 1)
             continue;
-        aln.qstart += (size_t)qs;
-        aln.qend += (size_t)qs;
-        aln.sstart += (size_t)ts;
-        aln.send += (size_t)ts;
+        db_remap_fwd(&aln, qs, ts);
         double pi = slush_aln_pident(&aln);
         double tc = slush_aln_tcov(&aln, rlen);
-        char status = 0;
-        if (pi + 1e-12 >= min_pident) {
-            if (tc >= 80.0) status = 'A';
-            else if (tc >= 40.0) status = 'F';
-        }
+        char status = db_classify(pi, tc, min_pident);
         if (status == 0) continue;
         passing[n_pass].status = status;
         passing[n_pass].rid = rid;
@@ -1612,9 +1493,8 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         passing[n_pass].rlen = rlen;
         n_pass++;
     }
-    n_cand = n_started;
     XFREE(started);
-    w->cand_sum += n_cand;
+    w->cand_sum += n_started;
     qsort(passing, n_pass, sizeof(DbHit), cmp_dbhit);
     for (size_t i = 0; i < n_pass; i++) {
         db_emit(out, passing[i].status, qid, db, passing[i].rid, qlen,
@@ -1628,6 +1508,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
 
 static void *db_worker_main(void *arg) {
     DbWorker *w = arg;
+    slush_bind_worker(w->worker, w->nworkers);
     w->mem = open_memstream(&w->buf, &w->buflen);
     if (w->mem == NULL) slush_die("cannot create per-thread output buffer");
     for (size_t i = w->first; i < w->last; i++) {
@@ -1645,7 +1526,6 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
     SlushSketchParams sp;
     if (slush_sp_new(&sp, db.p.k, 256, db.p.alphabet, db.p.canonical) != 0)
         slush_die("invalid db parameters in %s", cfg->index);
-    unsigned bucket_bits = get_u32(db.map + 28);
 
     gzFile fp = gzopen(cfg->input, "rb");
     if (fp == NULL) slush_die("cannot open %s", cfg->input);
@@ -1659,20 +1539,13 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
           "pident\taln_len\tqcov\ttcov\tqstart\tqend\tsstart\tsend\taln_score\n", out);
 
     int nthreads = slush_resolve_threads(cfg);
-    size_t BATCH = 4096;
-    const char *envb = getenv("SLUSH_BATCH");
-    if (envb != NULL) {
-        long b = strtol(envb, NULL, 10);
-        if (b > 0) BATCH = (size_t)b;
-    }
-    if (BATCH > 1000000) BATCH = 1000000;
+    size_t BATCH = slush_batch_size();
     DbQuery *batch = xmalloc(BATCH * sizeof(DbQuery));
     DbWorker *workers = xcalloc((size_t)nthreads, sizeof(DbWorker));
     pthread_t *tids = xmalloc((size_t)nthreads * sizeof(pthread_t));
     for (int i = 0; i < nthreads; i++) {
         workers[i].db = &db;
         workers[i].cfg = cfg;
-        workers[i].bucket_bits = bucket_bits;
     }
 
     uint64_t nqueries = 0, nhits = 0, ncands = 0;
@@ -1683,7 +1556,7 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
         do {
             size_t err_pos = 0, qlen = 0;
             uint8_t *norm = slush_normalize((const uint8_t *)ks->seq.s, ks->seq.l, &sp, &qlen, &err_pos);
-            batch[nb].qid = db_id(ks->name.s, cfg->header_format);
+            batch[nb].qid = slush_header_id(ks->name.s ? ks->name.s : "", cfg->header_format);
             batch[nb].norm = norm;
             batch[nb].qlen = qlen;
             nb++;
@@ -1700,7 +1573,8 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
             w->batch = batch;
             w->first = i * nb / nt;
             w->last = (i + 1) * nb / nt;
-            pthread_create(&tids[i], NULL, db_worker_main, w);
+            w->worker = (int)i; w->nworkers = (int)nt;
+            slush_spawn(&tids[i], db_worker_main, w);
         }
         for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
         for (size_t i = 0; i < nt; i++) {

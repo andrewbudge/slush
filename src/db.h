@@ -4,7 +4,7 @@
 #include "config.h"
 
 /* Positional-seed database (.slshdb): minimizer postings with positions
- * plus bundled normalized sequences. Prototype format v1 — see db.c. */
+ * plus bundled normalized sequences. Format v4 — see db.c. */
 int slush_cmd_createdb(const SlushConfig *cfg);
 int slush_cmd_search_db(const SlushConfig *cfg);
 

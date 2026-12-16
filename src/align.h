@@ -20,11 +20,9 @@ int slush_align(const uint8_t *query, size_t qlen, const uint8_t *target, size_t
 
 /* ksw2 global alignment (BLOSUM62 protein / match-mismatch nt).
  * Returns 0 when unavailable for these inputs (e.g. ambiguous nt
- * bytes); scores are identical to the scalar global DP. */
-int slush_align_gg2(const uint8_t *query, size_t qlen, const uint8_t *target, size_t tlen,
-                    SlushAlphabet alphabet, SlushAlignment *out);
-
-/* Banded variant: the alignment path is constrained to |i-j| <= band
+ * bytes); scores are identical to the scalar global DP.
+ *
+ * Banded variant: the alignment path is constrained to |i-j| <= band
  * (band < 0 = unbanded). Caller centres the expected diagonal at 0 by
  * construction of the slices. The result is the optimum within the
  * band, which equals the global optimum when the true path stays
@@ -41,9 +39,6 @@ int slush_align_gg2_band(const uint8_t *query, size_t qlen, const uint8_t *targe
 int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                               SlushAlphabet alpha, size_t aq, size_t at, size_t alen,
                               int band, SlushAlignment *out);
-
-/* Sum of diagonal scores for an identical sequence (trivial C-hit evidence). */
-int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet);
 
 /* Free the calling thread's reusable DP scratch buffers. */
 void slush_align_thread_cleanup(void);

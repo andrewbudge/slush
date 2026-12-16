@@ -10,7 +10,6 @@
 
 #include <fcntl.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,11 +80,6 @@ static int cmp_scored(const void *a, const void *b) {
     return x->rid < y->rid ? -1 : (x->rid > y->rid ? 1 : 0);
 }
 
-static uint32_t rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)
-         | ((uint32_t)p[3] << 24);
-}
-
 /* Collect distinct candidates from one postings table and score each by
  * sketch bin distance. */
 static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
@@ -99,7 +93,7 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
      * overlapped the ~100 ns random-access latency (cachegrind: 90% of
      * D1 misses in prange/pkey over the mmap'd tables). nkeys <= 1024
      * (v17 bands at bins=4096). */
-    size_t los[1024], his[1024];
+    size_t los[SLUSH_MAX_BANDS], his[SLUSH_MAX_BANDS];
     for (size_t j = 0; j < nkeys; j++) {
         slush_prange(table, keys[j], &los[j], &his[j]);
         if (his[j] > los[j])
@@ -144,19 +138,15 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
 static void cold_meta(const SlushIndex *idx, uint32_t rid, char **id, char **acc) {
     *id = *acc = NULL;
     if ((uint64_t)rid >= idx->n_hits) return;
-    uint32_t start = rd32(idx->map + idx->off_off + (size_t)rid * 4);
-    uint32_t end = rd32(idx->map + idx->off_off + (size_t)(rid + 1) * 4);
+    uint32_t start = slush_rd32(idx->map + idx->off_off + (size_t)rid * 4);
+    uint32_t end = slush_rd32(idx->map + idx->off_off + (size_t)(rid + 1) * 4);
     if (end < start || (size_t)end > idx->map_len - idx->cold_off) return;
     const uint8_t *p = idx->map + idx->cold_off + start;
     const uint8_t *lim = idx->map + idx->cold_off + end;
     for (int field = 0; field < 3; field++) {
-        uint64_t len = 0, shift = 0;
-        while (p < lim) {
-            uint8_t c = *p++;
-            len |= (uint64_t)(c & 0x7F) << shift;
-            if ((c & 0x80) == 0) break;
-            shift += 7;
-        }
+        uint64_t len = 0;
+        p = slush_get_varint_bounded(p, lim, &len);
+        if (p == NULL) { XFREE(*id); *id = NULL; return; }
         if (len > (uint64_t)(lim - p)) { XFREE(*id); *id = NULL; return; }
         if (field == 0) {
             *id = xmalloc((size_t)len + 1);
@@ -169,27 +159,6 @@ static void cold_meta(const SlushIndex *idx, uint32_t rid, char **id, char **acc
         }
         p += len;
     }
-}
-
-typedef struct {
-    char status;
-    uint32_t rid;
-    uint32_t d;
-    uint32_t score;
-} Hit;
-
-static char *query_id(const kseq_t *seq, SlushHeaderFormat fmt) {
-    const char *name = seq->name.s ? seq->name.s : "";
-    if (fmt == SLUSH_HEADER_TOKEN) return xstrdup(name);
-    const char *bar = strchr(name, '|');
-    if (bar == NULL) return xstrdup(name);
-    while (name < bar && (*name == ' ' || *name == '\t')) name++;
-    const char *end = bar;
-    while (end > name && (end[-1] == ' ' || end[-1] == '\t')) end--;
-    char *out = xmalloc((size_t)(end - name) + 1);
-    memcpy(out, name, (size_t)(end - name));
-    out[end - name] = '\0';
-    return out;
 }
 
 static void emit(FILE *out, const char *status, const char *qid, const char *bid,
@@ -230,13 +199,11 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
         }
     }
 
-    /* Per-query scratch on the stack (bins <= 4096 by construction):
-     * sketch <= 4096 B, occupancy <= 64 words, tier bands <= 1024.
-     * Avoids heap allocations per query. */
-    uint8_t sk[4096];
-    uint64_t occ[64];
-    uint32_t bkeys[1024];
-    slush_sketch(norm, qlen, sp, sk, occ);
+    /* Per-query scratch on the stack (sized by SLUSH_MAX_BINS /
+     * SLUSH_MAX_BANDS; valid bin counts guarantee the fit). */
+    uint8_t sk[SLUSH_MAX_BINS];
+    uint32_t bkeys[SLUSH_MAX_BANDS];
+    slush_sketch(norm, qlen, sp, sk);
 
     size_t nb = slush_band_keys(sk, sp, bkeys);
     Scored *scored = NULL;
@@ -292,58 +259,6 @@ typedef struct {
     int worker, nworkers;
 } Worker;
 
-static int parse_cpulist(const char *path, cpu_set_t *set) {
-    FILE *f = fopen(path, "r");
-    if (f == NULL) return -1;
-    char line[4096];
-    if (fgets(line, sizeof(line), f) == NULL) { fclose(f); return -1; }
-    fclose(f);
-    CPU_ZERO(set);
-    char *p = line;
-    while (*p != '\0') {
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == ',') p++;
-        if (*p == '\0') break;
-        char *end = NULL;
-        long a = strtol(p, &end, 10);
-        long b = a;
-        if (*end == '-') { p = end + 1; b = strtol(p, &end, 10); }
-        p = end;
-        for (long i = a; i <= b && i < CPU_SETSIZE; i++) CPU_SET((int)i, set);
-    }
-    return CPU_COUNT(set) > 0 ? 0 : -1;
-}
-
-/* NUMA-aware placement: on multi-node hosts, pin a worker to a CPU of its
- * node; otherwise spread workers across the online CPUs. */
-static void bind_worker(int worker, int nworkers) {
-    (void)nworkers;
-    cpu_set_t set;
-    char path[256];
-    cpu_set_t nodes[16];
-    int nn = 0;
-    for (int i = 0; i < 16; i++) {
-        snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", i);
-        if (parse_cpulist(path, &nodes[nn]) == 0) nn++;
-        else break;
-    }
-    if (nn > 1) {
-        set = nodes[worker % nn];
-    } else if (parse_cpulist("/sys/devices/system/cpu/online", &set) != 0) {
-        return;
-    }
-    int wanted = nn > 1 ? worker / nn : worker;
-    int seen = 0, chosen = -1;
-    for (int c = 0; c < CPU_SETSIZE; c++) {
-        if (!CPU_ISSET(c, &set)) continue;
-        if (seen++ == wanted) { chosen = c; break; }
-    }
-    if (chosen >= 0) {
-        CPU_ZERO(&set);
-        CPU_SET(chosen, &set);
-        (void)sched_setaffinity(0, sizeof(set), &set);
-    }
-}
-
 int slush_cmd_search(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->index == NULL) slush_die("search requires QUERIES and INDEX");
     if (slush_db_is_db_path(cfg->index)) return slush_cmd_search_db(cfg);
@@ -355,7 +270,7 @@ int slush_cmd_search(const SlushConfig *cfg) {
 
 static void *compare_worker_main(void *arg) {
     Worker *w = arg;
-    bind_worker(w->worker, w->nworkers);
+    slush_bind_worker(w->worker, w->nworkers);
     dedup_init(&w->dedup);
     w->mem = open_memstream(&w->buf, &w->buflen);
     if (w->mem == NULL) slush_die("cannot create per-thread output buffer");
@@ -396,13 +311,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     fputs("status\tquery_id\thit_id\thit_accession\tbin_distance\tsketch_score\tquery_len\tref_len\n", out);
 
     int nthreads = slush_resolve_threads(cfg);
-    size_t BATCH = 4096;
-    const char *envb = getenv("SLUSH_BATCH");
-    if (envb != NULL) {
-        long b = strtol(envb, NULL, 10);
-        if (b > 0) BATCH = (size_t)b;
-    }
-    if (BATCH > 1000000) BATCH = 1000000;
+    size_t BATCH = slush_batch_size();
     Query *batch = xmalloc(BATCH * sizeof(Query));
     Worker *workers = xmalloc((size_t)nthreads * sizeof(Worker));
     pthread_t *tids = xmalloc((size_t)nthreads * sizeof(pthread_t));
@@ -412,7 +321,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     while ((rc = kseq_read(seq)) >= 0) {
         size_t nb = 0;
         do {
-            char *qid = query_id(seq, cfg->header_format);
+            char *qid = slush_header_id(seq->name.s ? seq->name.s : "", cfg->header_format);
             size_t nlen = 0, errpos = 0;
             uint8_t *norm = slush_normalize((const uint8_t *)seq->seq.s, (size_t)seq->seq.l,
                                             sp, &nlen, &errpos);
@@ -433,7 +342,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
             w->first = i * nb / nt;
             w->last = (i + 1) * nb / nt;
             w->worker = (int)i; w->nworkers = (int)nt;
-            pthread_create(&tids[i], NULL, compare_worker_main, w);
+            slush_spawn(&tids[i], compare_worker_main, w);
         }
         for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
         for (size_t i = 0; i < nt; i++) {

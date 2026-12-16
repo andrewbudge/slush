@@ -14,10 +14,14 @@ typedef struct {
     int canonical;
 } SlushSketchParams;
 
+/* Valid bin counts are powers of two in [32, SLUSH_MAX_BINS]; sketches
+ * and band-key arrays sized by these bounds live on the stack. */
+#define SLUSH_MAX_BINS 4096
+#define SLUSH_MAX_BANDS (SLUSH_MAX_BINS / 4)
+
 void slush_sp_protein_default(SlushSketchParams *p);
 int slush_sp_new(SlushSketchParams *p, int k, int bins, SlushAlphabet alpha, int canonical);
 size_t slush_sketch_bytes(const SlushSketchParams *p);
-size_t slush_occ_words(const SlushSketchParams *p);
 size_t slush_tier_bands(const SlushSketchParams *p);
 
 /* Allocates the normalized sequence; returns NULL and sets *err_pos on an
@@ -28,11 +32,9 @@ uint8_t *slush_normalize(const uint8_t *seq, size_t len, const SlushSketchParams
 void slush_revcomp(const uint8_t *seq, size_t len, uint8_t *out);
 uint64_t slush_exact_key(const uint8_t *norm, size_t len, const SlushSketchParams *p);
 
-/* Writes bins bytes (8 bits per bin, low byte of the bin minimum); if
- * occ is non-NULL writes bins/64 occupancy
- * words (one bit per occupied bin before probe-copy fill). */
+/* Writes bins bytes (8 bits per bin, low byte of the bin minimum). */
 void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
-                  uint8_t *out, uint64_t *occ);
+                  uint8_t *out);
 
 /* Free the calling thread's retained sketch scratch buffers. */
 void slush_sketch_thread_cleanup(void);

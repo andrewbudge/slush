@@ -12,12 +12,10 @@
 #include <unistd.h>
 #include <zstd.h>
 
-#define PLSH_MAGIC "PLSH"
-#define PLSH_VERSION 17u
 #define PLSH_HEADER_LEN 56u
 #define MAX_BUCKET_BITS 28u
 
-/* rd32/rd64 accessors live in index.h (slush_rd32/slush_rd64). */
+/* rd32/rd64 accessors live in util.h (slush_rd32/slush_rd64). */
 #define rd32 slush_rd32
 #define rd64 slush_rd64
 
@@ -87,10 +85,11 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
         return load_fail(idx, err, errsz, "mmap failed: %s", strerror(errno));
     (void)madvise((void *)idx->map, idx->map_len, MADV_RANDOM);
     /* Large random-access indexes are TLB-bound; THP on the whole mapping
-     * and WILLNEED on the three bucket arrays keeps their page tables hot.
+     * and WILLNEED on the bucket arrays keeps their page tables hot.
      * Set SLUSH_NO_HUGEPAGE=1 to disable for A/B or measurement. */
     const char *no_hp = getenv("SLUSH_NO_HUGEPAGE");
-    if (no_hp == NULL || no_hp[0] == '0') {
+    int huge_ok = no_hp == NULL || no_hp[0] == '0';
+    if (huge_ok) {
         (void)madvise((void *)idx->map, idx->map_len, MADV_HUGEPAGE);
     }
 
@@ -138,14 +137,11 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     size_t bucket_bytes = bucket_slots * 4;
 
     uint64_t exact_len64 = rd64(b + 24);
-    uint64_t frag_len64 = rd64(b + 32);
+    (void)rd64(b + 32); /* frag_len: reserved, no fragment tier in v17 */
     if (exact_len64 > SIZE_MAX || exact_len64 % 12 != 0)
         return load_fail(idx, err, errsz, "exact_len %llu is not a multiple of 12",
                          (unsigned long long)exact_len64);
-    if (frag_len64 > SIZE_MAX || frag_len64 % 8 != 0)
-        return load_fail(idx, err, errsz, "frag_len %llu is not a multiple of 8",
-                         (unsigned long long)frag_len64);
-    size_t exact_len = (size_t)exact_len64, frag_len = (size_t)frag_len64;
+    size_t exact_len = (size_t)exact_len64;
 
     if (idx->n_hits > SIZE_MAX / stride)
         return load_fail(idx, err, errsz, "hot region size overflow");
@@ -163,15 +159,12 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     if (bands_len64 > SIZE_MAX || bands_len64 % 8 != 0)
         return load_fail(idx, err, errsz, "bands_len is invalid");
     size_t bands_len = (size_t)bands_len64;
-    size_t band_count = bands_len / 8, exact_count = exact_len / 12, frag_count = frag_len / 8;
-    if (band_count > UINT32_MAX || exact_count > UINT32_MAX || frag_count > UINT32_MAX)
+    size_t band_count = bands_len / 8, exact_count = exact_len / 12;
+    if (band_count > UINT32_MAX || exact_count > UINT32_MAX)
         return load_fail(idx, err, errsz, "posting count exceeds u32");
     if (advance(&cur, bands_len, idx->map_len, &start, idx, err, errsz, "band postings") != 0) return -1;
     if (advance(&cur, bucket_bytes, idx->map_len, &idx->band_buckets_off, idx, err, errsz,
                 "band bucket array") != 0) return -1;
-    /* No fragment tier: frag table is not stored (header field reserved). */
-    idx->frag_off = cur;
-    idx->frag_buckets_off = cur;
     if (advance(&cur, exact_len, idx->map_len, &idx->exact_off, idx, err, errsz,
                 "exact postings") != 0) return -1;
     if (advance(&cur, bucket_bytes, idx->map_len, &idx->exact_buckets_off, idx, err, errsz,
@@ -194,16 +187,13 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     if ((size_t)last > idx->map_len - idx->cold_off)
         return load_fail(idx, err, errsz, "cold offsets exceed cold region");
 
-    const char *no_hp2 = getenv("SLUSH_NO_HUGEPAGE");
-    if (no_hp2 == NULL || no_hp2[0] == '0') {
+    if (huge_ok) {
         (void)madvise((void *)(b + idx->band_buckets_off), bucket_bytes, MADV_WILLNEED);
         (void)madvise((void *)(b + idx->exact_buckets_off), bucket_bytes, MADV_WILLNEED);
     }
 
     init_postings(&idx->bands, b + idx->bands_off + 8, band_count,
                   b + idx->band_buckets_off, bucket_bits, 32, 8);
-    (void)frag_len; (void)frag_count;
-    init_postings(&idx->frag, NULL, 0, NULL, bucket_bits, 32, 8);
     init_postings(&idx->exact, b + idx->exact_off, exact_count,
                   b + idx->exact_buckets_off, bucket_bits, 64, 12);
     return 0;

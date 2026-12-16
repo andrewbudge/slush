@@ -8,6 +8,7 @@
  */
 #include "cli.h"
 
+#include "index.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -37,7 +38,7 @@ static void usage_index(FILE *out) {
         "\n"
         "  --header-format FMT   FASTA header parsing: pipe (id|accession) or token\n"
         "                        (default: token)\n"
-        "  --min-len N           minimum sequence length (default: 1)\n"
+        "  --min-len N           minimum sequence length (default: 50)\n"
         "  --limit N             index at most N sequences (default: all)\n"
         "  --shards N            internal shards per batch (default: 4x threads);\n"
         "                        shards are merged into a single index\n"
@@ -87,9 +88,9 @@ static void usage_compare(FILE *out) {
         "\n"
         "  --header-format FMT   FASTA header parsing: pipe or token (default: token)\n"
         "  --sketch-score N      minimum sketch score threshold (default: 25)\n"
-        "  --min-len N           minimum query sequence length (default: 1)\n"
+        "  --min-len N           minimum query sequence length (default: 50)\n"
         "  --perf-stats          print performance statistics to stderr\n"
-        "  --topk N              report at most N hits per query (default: all)\n"
+        "  --topk N              report at most N hits per query (default: 1)\n"
         "  --frag-occ-gate F     fragment occurrence frequency gate (0.0–1.0)\n"
         "  --threads N           worker threads (default: min(cpus,8); --threads\n"
         "                        overrides SLUSH_THREADS)\n"
@@ -103,9 +104,9 @@ static void usage_search(FILE *out) {
         "\n"
         "  --header-format FMT   FASTA header parsing: pipe or token (default: token)\n"
         "  --sketch-score N      minimum sketch score threshold (default: 25)\n"
-        "  --min-len N           minimum query sequence length (default: 1)\n"
+        "  --min-len N           minimum query sequence length (default: 50)\n"
         "  --perf-stats          print performance statistics to stderr\n"
-        "  --topk N              report at most N hits per query (default: all)\n"
+        "  --topk N              report at most N hits per query (default: 1)\n"
         "  --min-pident F        minimum percent identity for alignment (0.0–100.0;\n"
         "                        default: 90 nucleotide / 70 protein)\n"
         "  --frag-occ-gate F     fragment occurrence frequency gate (0.0–1.0)\n"
@@ -210,7 +211,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
         return 1;
     }
     if (strcmp(argv[1], "--version") == 0) {
-        puts("slush 0.1.0 (format v15)");
+        printf("slush %s (format v%u)\n", SLUSH_VERSION, PLSH_VERSION);
         return 1;
     }
 
@@ -276,7 +277,7 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
                 else slush_die("invalid --header-format '%s'", s.arg);
                 break;
             case 'm': cfg->min_len = parse_uint("min-len", s.arg); break;
-            case 'L': cfg->limit = strtoul(s.arg, NULL, 10); break;
+            case 'L': cfg->limit = parse_uint("limit", s.arg); break;
             case 'S': cfg->shards = parse_uint("shards", s.arg); break;
             case 'P': cfg->profile = s.arg; break;
             case 'k': cfg->kmer = (int)parse_uint("kmer", s.arg); break;

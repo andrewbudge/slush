@@ -10,20 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint64_t parse_u64(const char *s) {
-    uint64_t v = 0;
-    while (*s) {
-        int hi = -1;
-        if (*s >= '0' && *s <= '9') hi = *s - '0';
-        else if (*s >= 'a' && *s <= 'f') hi = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'F') hi = *s - 'A' + 10;
-        if (hi < 0) break;
-        v = (v << 4) | (uint64_t)hi;
-        s++;
-    }
-    return v;
-}
-
 static void check_hex_bytes(const char *want, const uint8_t *got, size_t n, const char *label) {
     uint8_t expected[4096];
     size_t m = unhex(want, expected, sizeof(expected));
@@ -77,12 +63,11 @@ static void test_protein_vectors(void) {
     CHECK(p.k == 4 && p.bins == 256);
 
     uint8_t norm[4096], sk[4096];
-    uint64_t occ[64];
     size_t nlen = unhex(field(golden_text(), "protein.norm"), norm, sizeof(norm));
     CHECK(nlen == 130);
-    slush_sketch(norm, nlen, &p, sk, occ);
+    slush_sketch(norm, nlen, &p, sk);
     check_hex_bytes(field(golden_text(), "protein.sketch"), sk, slush_sketch_bytes(&p), "protein.sketch");
-    CHECK(slush_exact_key(norm, nlen, &p) == parse_u64(field(golden_text(), "protein.exact_key")));
+    CHECK(slush_exact_key(norm, nlen, &p) == parse_hex_u64(field(golden_text(), "protein.exact_key")));
 
     uint32_t keys[256];
     size_t nb = slush_band_keys(sk, &p, keys);
@@ -92,7 +77,7 @@ static void test_protein_vectors(void) {
     uint8_t var[4096], vsk[4096];
     size_t vlen = unhex(field(golden_text(), "protein.variant.norm"), var, sizeof(var));
     CHECK(vlen == nlen);
-    slush_sketch(var, vlen, &p, vsk, NULL);
+    slush_sketch(var, vlen, &p, vsk);
     check_hex_bytes(field(golden_text(), "protein.variant.sketch"), vsk,
                     slush_sketch_bytes(&p), "protein.variant.sketch");
     uint32_t d = (uint32_t)p.bins - slush_matching_bins(sk, vsk, slush_sketch_bytes(&p));
@@ -105,12 +90,12 @@ static void test_nucleotide_vectors(void) {
     uint8_t norm[4096], sk[4096], rc[4096], rsk[4096];
     size_t nlen = unhex(field(golden_text(), "nucleotide.norm"), norm, sizeof(norm));
     CHECK(nlen == 47);
-    slush_sketch(norm, nlen, &p, sk, NULL);
+    slush_sketch(norm, nlen, &p, sk);
     check_hex_bytes(field(golden_text(), "nucleotide.sketch"), sk,
                     slush_sketch_bytes(&p), "nucleotide.sketch");
     slush_revcomp(norm, nlen, rc);
     check_hex_bytes(field(golden_text(), "nucleotide.revcomp"), rc, nlen, "nucleotide.revcomp");
-    slush_sketch(rc, nlen, &p, rsk, NULL);
+    slush_sketch(rc, nlen, &p, rsk);
     check_hex_bytes(field(golden_text(), "nucleotide.revcomp.sketch"), rsk,
                     slush_sketch_bytes(&p), "nucleotide.revcomp.sketch");
     CHECK(slush_matching_bins(sk, rsk, slush_sketch_bytes(&p))
@@ -352,8 +337,8 @@ static void test_align_equivalence(void) {
            tie_diff[2], tie_total[2], tie_diff[3], tie_total[3]);
 }
 
-/* slush_align_gg2 (ksw2 global) must match the reference global DP
- * score exactly on protein and ACGT-nucleotide inputs. */
+/* slush_align_gg2_band unbanded (ksw2 global) must match the reference
+ * global DP score exactly on protein and ACGT-nucleotide inputs. */
 static void test_align_gg2_equivalence(void) {
     static const char *const prot_alpha = "ARNDCQEGHILKMFPSTWYVXZBU*";
     static const char *const nt_alpha = "ACGT";
@@ -376,8 +361,8 @@ static void test_align_gg2_equivalence(void) {
         }
         int ref = ref_dp_score(q, n, t, m, prot, 0);
         SlushAlignment a;
-        int rcv = slush_align_gg2(q, n, t, m,
-                                  prot ? SLUSH_ALPHA_PROTEIN : SLUSH_ALPHA_NUCLEOTIDE, &a);
+        int rcv = slush_align_gg2_band(q, n, t, m,
+                                  prot ? SLUSH_ALPHA_PROTEIN : SLUSH_ALPHA_NUCLEOTIDE, -1, &a);
         if (rcv != 1 || a.score != ref) {
             printf("gg2 iter %d prot=%d n=%zu m=%zu: rc=%d score=%d ref=%d\n",
                    iter, prot, n, m, rcv, a.score, ref);

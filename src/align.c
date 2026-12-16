@@ -1,5 +1,6 @@
 #include "align.h"
 
+#include "sketch.h"
 #include "util.h"
 
 #include <limits.h>
@@ -53,17 +54,16 @@ static int aa_index(uint8_t b) {
 #define KSW_SYMBOLS 27
 static int8_t ksw_matrix[KSW_SYMBOLS * KSW_SYMBOLS];
 static pthread_once_t ksw_once = PTHREAD_ONCE_INIT;
-static const char AA_ORDER[] = "ARNDCQEGHILKMFPSTWYV";
+/* BLOSUM62 rows/cols above follow the "ARNDCQEGHILKMFPSTWYV" order
+ * that aa_index() encodes. */
 
 static void init_ksw_matrix(void) {
     static const char SYMS[KSW_SYMBOLS + 1] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ*";
+    int sym_aa[KSW_SYMBOLS];
+    for (int i = 0; i < KSW_SYMBOLS; i++) sym_aa[i] = aa_index((uint8_t)SYMS[i]);
     for (int i = 0; i < KSW_SYMBOLS; i++) {
         for (int j = 0; j < KSW_SYMBOLS; j++) {
-            int vi = -1, vj = -1;
-            for (int k = 0; k < 20; k++) {
-                if (AA_ORDER[k] == SYMS[i]) vi = k;
-                if (AA_ORDER[k] == SYMS[j]) vj = k;
-            }
+            int vi = sym_aa[i], vj = sym_aa[j];
             if (vi >= 0 && vj >= 0)
                 ksw_matrix[i * KSW_SYMBOLS + j] = (int8_t)BLOSUM62[vi][vj];
             else if (i == j) ksw_matrix[i * KSW_SYMBOLS + j] =
@@ -110,45 +110,54 @@ static const int8_t NT_MAT5[25] = {
     2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
 };
 
+/* Scoring matrix for an alphabet: protein uses the lazily built
+ * 27-symbol BLOSUM62 matrix, nucleotide the fixed 5-symbol one. */
+static const int8_t *ksw_matrix_for(SlushAlphabet alpha, int *nsym) {
+    if (alpha == SLUSH_ALPHA_PROTEIN) {
+        pthread_once(&ksw_once, init_ksw_matrix);
+        *nsym = KSW_SYMBOLS;
+        return ksw_matrix;
+    }
+    *nsym = 5;
+    return NT_MAT5;
+}
+
+/* Encode one sequence for ksw2. Protein: 'A'-'Z' -> 0-25, '*' -> 26,
+ * anything else -> 20. Nucleotide: A/C/G/T/U -> 0-3; other bytes fail
+ * (return 0) unless nt_wildcard, where they become symbol 4 (the
+ * all-zero row of NT_MAT5, used by anchor extension). */
+static int encode_ksw(const uint8_t *seq, size_t len, SlushAlphabet alpha,
+                      int nt_wildcard, uint8_t *out) {
+    if (alpha == SLUSH_ALPHA_PROTEIN) {
+        for (size_t i = 0; i < len; i++)
+            out[i] = (seq[i] >= 'A' && seq[i] <= 'Z') ? (uint8_t)(seq[i] - 'A')
+                   : seq[i] == '*' ? 26 : 20;
+        return 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        switch (seq[i]) {
+            case 'A': out[i] = 0; break;
+            case 'C': out[i] = 1; break;
+            case 'G': out[i] = 2; break;
+            case 'T': case 'U': out[i] = 3; break;
+            default:
+                if (!nt_wildcard) return 0;
+                out[i] = 4; break;
+        }
+    }
+    return 1;
+}
+
 static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                           SlushAlphabet alpha, int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || n > INT32_MAX || m > INT32_MAX) return 0;
     uint8_t *qe = xmalloc(n), *te = xmalloc(m);
     int nsym;
-    const int8_t *mat;
-    if (alpha == SLUSH_ALPHA_PROTEIN) {
-        pthread_once(&ksw_once, init_ksw_matrix);
-        for (size_t i = 0; i < n; i++)
-            qe[i] = (q[i] >= 'A' && q[i] <= 'Z') ? (uint8_t)(q[i] - 'A')
-                    : q[i] == '*' ? 26 : 20;
-        for (size_t i = 0; i < m; i++)
-            te[i] = (t[i] >= 'A' && t[i] <= 'Z') ? (uint8_t)(t[i] - 'A')
-                    : t[i] == '*' ? 26 : 20;
-        nsym = KSW_SYMBOLS;
-        mat = ksw_matrix;
-    } else {
-        /* ACGT fast path (U counts as T, matching pair_score); any
-         * ambiguous byte falls back to scalar DP (return 0). */
-        for (size_t i = 0; i < n; i++) {
-            switch (q[i]) {
-                case 'A': qe[i] = 0; break;
-                case 'C': qe[i] = 1; break;
-                case 'G': qe[i] = 2; break;
-                case 'T': case 'U': qe[i] = 3; break;
-                default: XFREE(qe); XFREE(te); return 0;
-            }
-        }
-        for (size_t i = 0; i < m; i++) {
-            switch (t[i]) {
-                case 'A': te[i] = 0; break;
-                case 'C': te[i] = 1; break;
-                case 'G': te[i] = 2; break;
-                case 'T': case 'U': te[i] = 3; break;
-                default: XFREE(qe); XFREE(te); return 0;
-            }
-        }
-        nsym = 5;
-        mat = NT_MAT5;
+    const int8_t *mat = ksw_matrix_for(alpha, &nsym);
+    /* ACGT fast path (U counts as T, matching pair_score); any
+     * ambiguous nt byte falls back to scalar DP (return 0). */
+    if (!encode_ksw(q, n, alpha, 0, qe) || !encode_ksw(t, m, alpha, 0, te)) {
+        XFREE(qe); XFREE(te); return 0;
     }
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
@@ -176,21 +185,11 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     return aln_len != 0;
 }
 
-static int align_simd(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
-                      SlushAlphabet alpha, SlushAlignMode mode, SlushAlignment *out) {
-    if (mode != SLUSH_ALIGN_GLOBAL || alpha != SLUSH_ALPHA_PROTEIN) return 0;
-    return align_gg2_ksw2(q, n, t, m, alpha, -1, out);
-}
-
 /* Public ksw2 global alignment for interpreter-style callers (db.c):
  * protein via the 27-symbol BLOSUM62 matrix, nucleotide via a 5-symbol
  * match/mismatch matrix (ACGT-only; ambiguous bytes return 0 so the
- * caller falls back to scalar DP with exact pair_score semantics). */
-int slush_align_gg2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
-                    SlushAlphabet alpha, SlushAlignment *out) {
-    return align_gg2_ksw2(q, n, t, m, alpha, -1, out);
-}
-
+ * caller falls back to scalar DP with exact pair_score semantics).
+ * band < 0 = unbanded. */
 int slush_align_gg2_band(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                          SlushAlphabet alpha, int band, SlushAlignment *out) {
     return align_gg2_ksw2(q, n, t, m, alpha, band, out);
@@ -233,43 +232,14 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
     if (n > INT32_MAX || m > INT32_MAX) return 0;
     uint8_t *qe = xmalloc(n), *te = xmalloc(m);
     int nsym;
-    const int8_t *mat;
+    const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     int flag = KSW_EZ_GENERIC_SC | KSW_EZ_EXTZ_ONLY;
-    if (alpha == SLUSH_ALPHA_PROTEIN) {
-        pthread_once(&ksw_once, init_ksw_matrix);
-        for (size_t i = 0; i < n; i++)
-            qe[i] = (q[i] >= 'A' && q[i] <= 'Z') ? (uint8_t)(q[i] - 'A')
-                    : q[i] == '*' ? 26 : 20;
-        for (size_t i = 0; i < m; i++)
-            te[i] = (t[i] >= 'A' && t[i] <= 'Z') ? (uint8_t)(t[i] - 'A')
-                    : t[i] == '*' ? 26 : 20;
-        nsym = KSW_SYMBOLS;
-        mat = ksw_matrix;
-    } else {
-        /* Ambiguous nt bytes become the neutral wildcard symbol (row 4
-         * of NT_MAT5 is all-zero): score 0 against anything, unlike the
-         * gg2 path which refuses ambiguous slices entirely. */
-        for (size_t i = 0; i < n; i++) {
-            switch (q[i]) {
-                case 'A': qe[i] = 0; break;
-                case 'C': qe[i] = 1; break;
-                case 'G': qe[i] = 2; break;
-                case 'T': case 'U': qe[i] = 3; break;
-                default: qe[i] = 4; break;
-            }
-        }
-        for (size_t i = 0; i < m; i++) {
-            switch (t[i]) {
-                case 'A': te[i] = 0; break;
-                case 'C': te[i] = 1; break;
-                case 'G': te[i] = 2; break;
-                case 'T': case 'U': te[i] = 3; break;
-                default: te[i] = 4; break;
-            }
-        }
-        nsym = 5;
-        mat = NT_MAT5;
-    }
+    /* Ambiguous nt bytes become the neutral wildcard symbol (row 4 of
+     * NT_MAT5 is all-zero): score 0 against anything, unlike the gg2
+     * path which refuses ambiguous slices entirely. Encoding with
+     * nt_wildcard always succeeds. */
+    (void)encode_ksw(q, n, alpha, 1, qe);
+    (void)encode_ksw(t, m, alpha, 1, te);
     size_t matches = 0, aln_len = 0;
     int32_t iscore = 0;
     for (size_t j = 0; j < alen; j++) {
@@ -459,14 +429,10 @@ static void finish_traceback(size_t i, size_t j, size_t q_end, size_t s_end,
             break;
         }
     }
-    out->score = score_at_end;
-    out->matches = matches;
-    out->aln_len = aln_len;
-    out->q_aligned = q_aln;
-    out->t_aligned = t_aln;
-    out->qstart = i + 1;
+    finish_aln(out, score_at_end, matches, aln_len, q_aln, t_aln, i + 1, j + 1);
+    /* finish_aln derives the ends from the starts and consumed counts;
+     * they equal q_end/s_end by the traceback invariant. */
     out->qend = q_end;
-    out->sstart = j + 1;
     out->send = s_end;
 }
 
@@ -689,7 +655,7 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
          * (Scores are identical; rare tied-optimal CIGARs may differ —
          * make check validates the golden fixtures.) */
         if (mode == SLUSH_ALIGN_GLOBAL && alpha == SLUSH_ALPHA_PROTEIN
-            && align_simd(q, n, t, m, alpha, mode, out))
+            && align_gg2_ksw2(q, n, t, m, alpha, -1, out))
             return 1;
         /* Large matrix: try an exact band around the best-voted diagonal first
          * when the band covers a small fraction of the full DP. The banded DP
@@ -733,7 +699,8 @@ static int align_oriented(const uint8_t *q, size_t n, const uint8_t *t, size_t m
                     return 1;
             }
         }
-        if (align_simd(q, n, t, m, alpha, mode, out)) return 1;
+        /* No second SIMD attempt: the protein-global case already
+         * attempted above is the only one align_gg2_ksw2 serves here. */
         return align_full(q, n, t, m, alpha, mode, out);
     }
     if (mode == SLUSH_ALIGN_GLOBAL) {
@@ -780,19 +747,7 @@ int slush_align(const uint8_t *q, size_t qlen, const uint8_t *t, size_t tlen,
     SlushAlignment fwd;
     int have_fwd = align_oriented(q, qlen, t, tlen, alpha, mode, &fwd);
     uint8_t *rc = xmalloc(qlen ? qlen : 1);
-    for (size_t i = 0; i < qlen; i++) {
-        uint8_t b = q[qlen - 1 - i];
-        switch (b) {
-            case 'A': b = 'T'; break; case 'T': case 'U': b = 'A'; break;
-            case 'C': b = 'G'; break; case 'G': b = 'C'; break;
-            case 'R': b = 'Y'; break; case 'Y': b = 'R'; break;
-            case 'K': b = 'M'; break; case 'M': b = 'K'; break;
-            case 'B': b = 'V'; break; case 'V': b = 'B'; break;
-            case 'D': b = 'H'; break; case 'H': b = 'D'; break;
-            default: break;
-        }
-        rc[i] = b;
-    }
+    slush_revcomp(q, qlen, rc);
     int same = qlen > 0 && memcmp(rc, q, qlen) == 0;
     if (same) {
         XFREE(rc);
@@ -814,12 +769,6 @@ int slush_align(const uint8_t *q, size_t qlen, const uint8_t *t, size_t tlen,
     if (have_fwd) { *out = fwd; return 1; }
     if (have_rev) { *out = rev; return 1; }
     return 0;
-}
-
-int32_t slush_aln_self_score(const uint8_t *seq, size_t len, SlushAlphabet alphabet) {
-    int32_t sum = 0;
-    for (size_t i = 0; i < len; i++) sum += pair_score(seq[i], seq[i], alphabet);
-    return sum;
 }
 
 double slush_aln_pident(const SlushAlignment *a) {
