@@ -88,14 +88,22 @@ void slush_log(const char *file, int line, const char *fmt, ...) {
 
 /* Periodic status state */
 static uint64_t g_status_start_ns;
+static uint64_t g_status_last_ns;
 static uint64_t g_status_last;
 static int g_status_active;
 static const char *g_status_done_label = "queries";
 static const char *g_status_hits_label = "hits";
 static const char *g_status_rate_label = "q";
 
+/* Status refresh interval. Time-based (not count-based) so the gap
+ * between updates stays constant however long the run goes: a
+ * count-based step of 1% of done-so-far grows without bound and the
+ * line appears to freeze late in long runs. */
+#define SLUSH_STATUS_INTERVAL_NS 1000000000ULL
+
 void slush_status_start(const char *done_label, const char *hits_label, const char *rate_label) {
     g_status_start_ns = slush_now_ns();
+    g_status_last_ns = g_status_start_ns;
     g_status_last = 0;
     g_status_active = 1;
     if (done_label) g_status_done_label = done_label;
@@ -104,16 +112,14 @@ void slush_status_start(const char *done_label, const char *hits_label, const ch
 }
 
 void slush_status(uint64_t done, uint64_t hits) {
-    if (!g_status_active) return;
+    if (!g_status_active || done == g_status_last) return;
 
-    /* Report at ~1% intervals or every 10k, whichever is larger */
-    uint64_t step = done > 10000 ? done / 100 : 10000;
-    if (step < 10000) step = 10000;
-    if (done - g_status_last < step && done != g_status_last) return;
+    uint64_t now_ns = slush_now_ns();
+    if (now_ns - g_status_last_ns < SLUSH_STATUS_INTERVAL_NS) return;
     g_status_last = done;
+    g_status_last_ns = now_ns;
 
-    uint64_t elapsed_ns = slush_now_ns() - g_status_start_ns;
-    double elapsed_s = (double)elapsed_ns / 1e9;
+    double elapsed_s = (double)(now_ns - g_status_start_ns) / 1e9;
     double rate = elapsed_s > 0 ? (double)done / elapsed_s : 0;
 
     fprintf(stderr, "\r[INFO] %s %s=%llu %s=%llu %.0f %s/s (%.1fs)",
