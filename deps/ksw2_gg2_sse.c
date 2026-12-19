@@ -3,6 +3,29 @@
 
 #ifdef __SSE2__
 #include <emmintrin.h>
+#include <string.h>
+
+/* Thread-local reusable work buffers: gg2 runs per candidate slice,
+ * and the backtrack matrix alone can exceed the mmap threshold, so
+ * malloc/free per call churns pages. Grow-only; the u/v/x/y/s arena
+ * is re-zeroed per call (the kernel reads padding cells), while
+ * p/qr/off are fully overwritten. Freed by ksw_gg2_sse_cleanup(). */
+static __thread uint8_t *gg2_tls_mem, *gg2_tls_qr, *gg2_tls_mem2;
+static __thread size_t gg2_tls_mem_cap, gg2_tls_qr_cap, gg2_tls_mem2_cap;
+static __thread int *gg2_tls_off;
+static __thread size_t gg2_tls_off_cap;
+
+void ksw_gg2_sse_cleanup(void) {
+	free(gg2_tls_mem); gg2_tls_mem = NULL; gg2_tls_mem_cap = 0;
+	free(gg2_tls_qr); gg2_tls_qr = NULL; gg2_tls_qr_cap = 0;
+	free(gg2_tls_mem2); gg2_tls_mem2 = NULL; gg2_tls_mem2_cap = 0;
+	free(gg2_tls_off); gg2_tls_off = NULL; gg2_tls_off_cap = 0;
+}
+
+static inline uint8_t *gg2_tls_grow(uint8_t **buf, size_t *cap, size_t need) {
+	if (need > *cap) { *buf = realloc(*buf, need); *cap = need; }
+	return *buf;
+}
 
 #ifdef __SSE4_1__
 #include <smmintrin.h>
@@ -29,13 +52,15 @@ int ksw_gg2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_
 	n_col_ = (n_col + 15) / 16 + 1;
 	n_col = n_col_ * 16;
 
-	mem = (uint8_t*)kcalloc(km, tlen_ * 5 + 1, 16);
+	mem = gg2_tls_grow(&gg2_tls_mem, &gg2_tls_mem_cap, (size_t)(tlen_ * 5 + 1) * 16);
+	memset(mem, 0, (size_t)(tlen_ * 5 + 1) * 16); // zero-init like kcalloc
 	u = (__m128i*)(((size_t)mem + 15) >> 4 << 4); // 16-byte aligned
 	v = u + tlen_, x = v + tlen_, y = x + tlen_, s = y + tlen_;
-	qr = (uint8_t*)kcalloc(km, qlen, 1);
-	mem2 = (uint8_t*)kmalloc(km, ((size_t)(qlen + tlen - 1) * n_col_ + 1) * 16);
+	qr = gg2_tls_grow(&gg2_tls_qr, &gg2_tls_qr_cap, qlen);
+	mem2 = gg2_tls_grow(&gg2_tls_mem2, &gg2_tls_mem2_cap, ((size_t)(qlen + tlen - 1) * n_col_ + 1) * 16);
 	p = (__m128i*)(((size_t)mem2 + 15) >> 4 << 4);
-	off = (int*)kmalloc(km, (qlen + tlen - 1) * sizeof(int));
+	off = (int*)gg2_tls_grow((uint8_t**)&gg2_tls_off, &gg2_tls_off_cap,
+	                         (size_t)(qlen + tlen - 1) * sizeof(int));
 
 	for (t = 0; t < qlen; ++t)
 		qr[t] = query[qlen - 1 - t];
@@ -119,9 +144,11 @@ int ksw_gg2_sse(void *km, int qlen, const uint8_t *query, int tlen, const uint8_
 		last_st = st, last_en = en;
 		//for (t = st0; t <= en0; ++t) printf("(%d,%d)\t(%d,%d,%d,%d)\t%x\n", r, t, ((uint8_t*)u)[t], ((uint8_t*)v)[t], ((uint8_t*)x)[t], ((uint8_t*)y)[t], ((uint8_t*)(p + r * n_col_))[t-st]); // for debugging
 	}
-	kfree(km, mem); kfree(km, qr);
 	ksw_backtrack(km, 1, 0, 0, (uint8_t*)p, off, 0, n_col, tlen-1, qlen-1, m_cigar_, n_cigar_, cigar_);
-	kfree(km, mem2); kfree(km, off);
 	return H0;
 }
 #endif // __SSE2__
+
+#ifndef __SSE2__
+void ksw_gg2_sse_cleanup(void) {}
+#endif
