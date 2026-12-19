@@ -7,36 +7,32 @@
  * this stub returns "unavailable" and callers fall back to SSE2. */
 #ifdef __AVX2__
 #include <immintrin.h>
+#include <string.h>
 
 #define KSW_VLEN 32
 
-/* Shift v left by one byte across the full 256-bit vector, inserting
- * carry_in's byte 0 at position 0; *carry_out receives v's byte 31 at
- * its byte 0 (other bytes are don't-cares, masked by the blend below
- * and the caller's byte-0 use). AVX2 byte shifts are 128-bit-lane
- * local, so byte 16 must be repaired from byte 15 via permute4x64. */
-static inline __m256i ksw_shiftl1_epi8(__m256i v, __m256i carry_in,
-                                       __m256i *carry_out, __m256i mask16,
-                                       __m256i mask01) {
-	__m256i s = _mm256_slli_si256(v, 1);
-	/* lane0 byte0 <- v[15], lane1 byte0 <- v[31] */
-	__m256i t = _mm256_srli_si256(v, 15);
-	*carry_out = _mm256_permute4x64_epi64(t, _MM_SHUFFLE(0, 1, 3, 2)); /* byte0 <- v[31] */
-	__m256i fix = _mm256_permute4x64_epi64(t, _MM_SHUFFLE(0, 0, 0, 0)); /* byte16 <- v[15] */
-	s = _mm256_blendv_epi8(s, fix, mask16);
-	/* carry_in (a previous chunk's *carry_out) is only meaningful at
-	 * byte 0; its permuted lanes hold junk at byte 24. */
-	return _mm256_or_si256(s, _mm256_and_si256(carry_in, mask01));
-}
+/* The x/v "shift left by one byte" step is done with an unaligned
+ * load from one byte before the chunk (see core loop): byte 0 then
+ * holds the previous chunk's byte 31 for free, instead of AVX2's
+ * lane-local byte shifts plus permute/blend repair. Only the first
+ * chunk of each anti-diagonal needs its byte 0 replaced by the
+ * boundary carry (x1_/v1_), via a mask01 blend. */
 
 int ksw_gg2_avx2(void *km, int qlen, const uint8_t *query, int tlen, const uint8_t *target, int8_t m, const int8_t *mat, int8_t q, int8_t e, int w, int *m_cigar_, int *n_cigar_, uint32_t **cigar_)
 {
 	int r, t, n_col, n_col_, *off, tlen_, last_st, last_en, H0 = 0, last_H0_t = 0;
 	uint8_t *qr, *mem, *mem2;
 	__m256i *u, *v, *x, *y, *s, *p;
-	__m256i q_, qe2_, zero_, flag1_, flag2_, flag8_, flag16_, mask16_, mask01_;
-	static const int8_t mask16_bytes[KSW_VLEN] = { [16] = -1 };
+	__m256i q_, qe2_, zero_, flag1_, flag2_, flag8_, flag16_, mask01_, sc_mch_, sc_mis_;
 	static const int8_t mask01_bytes[KSW_VLEN] = { [0] = -1 };
+	/* Match/mismatch matrix (slush nucleotide): when mat is exactly
+	 * this pattern the score fill is a cmpeq/blendv instead of a
+	 * scalar gather. Verified byte-for-byte, so generic callers are
+	 * unaffected. */
+	static const int8_t nt_mat_pat[25] = {
+		2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
+	};
+	const int nt_fast = (m == 5 && memcmp(mat, nt_mat_pat, sizeof nt_mat_pat) == 0);
 
 	zero_   = _mm256_set1_epi8(0);
 	q_      = _mm256_set1_epi8(q);
@@ -45,8 +41,9 @@ int ksw_gg2_avx2(void *km, int qlen, const uint8_t *query, int tlen, const uint8
 	flag2_  = _mm256_set1_epi8(2);
 	flag8_  = _mm256_set1_epi8(0x08);
 	flag16_ = _mm256_set1_epi8(0x10);
-	mask16_ = _mm256_load_si256((const __m256i*)mask16_bytes);
 	mask01_ = _mm256_load_si256((const __m256i*)mask01_bytes);
+	sc_mch_ = _mm256_set1_epi8(mat[0]);
+	sc_mis_ = _mm256_set1_epi8(mat[1]);
 
 	if (w < 0) w = tlen > qlen? tlen : qlen;
 	n_col = w + 1 < tlen? w + 1 : tlen; // number of columns in the backtrack matrix
@@ -85,22 +82,62 @@ int ksw_gg2_avx2(void *km, int qlen, const uint8_t *query, int tlen, const uint8
 		} else x1 = 0, v1 = r? q : 0;
 		if (en >= r) ((uint8_t*)y)[r] = 0, ((uint8_t*)u)[r] = r? q : 0;
 		// loop fission: set scores first
-		for (t = st0; t <= en0; ++t)
-			((uint8_t*)s)[t] = mat[target[t] * m + qr[t + qlen - 1 - r]];
+		if (nt_fast) {
+			/* Vector fill for full interior chunks only: chunk loads
+			 * stay within [st0, en0] (hence within the target/qr
+			 * allocations); the padded edges go through the scalar
+			 * loop below. Chunk c covers t in [32c, 32c+31]. */
+			int c0 = (st0 + KSW_VLEN - 1) / KSW_VLEN;
+			int c1 = (en0 + 1) / KSW_VLEN; // exclusive
+			const uint8_t *qrr = qr + (qlen - 1 - r);
+			for (t = c0; t < c1; ++t) {
+				__m256i tv = _mm256_loadu_si256((const __m256i*)(target + (size_t)t * KSW_VLEN));
+				__m256i qv = _mm256_loadu_si256((const __m256i*)(qrr + (size_t)t * KSW_VLEN));
+				__m256i eq = _mm256_cmpeq_epi8(tv, qv);
+				_mm256_store_si256(&s[t], _mm256_blendv_epi8(sc_mis_, sc_mch_, eq));
+			}
+			int head_end = c0 * KSW_VLEN;
+			if (head_end > en0 + 1) head_end = en0 + 1;
+			for (t = st0; t < head_end; ++t)
+				((uint8_t*)s)[t] = mat[target[t] * m + qr[t + qlen - 1 - r]];
+			int tail_st = c1 * KSW_VLEN;
+			if (tail_st < st0) tail_st = st0;
+			for (t = tail_st; t <= en0; ++t)
+				((uint8_t*)s)[t] = mat[target[t] * m + qr[t + qlen - 1 - r]];
+		} else {
+			for (t = st0; t <= en0; ++t)
+				((uint8_t*)s)[t] = mat[target[t] * m + qr[t + qlen - 1 - r]];
+		}
 		// core loop
 		x1_ = _mm256_setr_epi32((uint8_t)x1, 0, 0, 0, 0, 0, 0, 0);
 		v1_ = _mm256_setr_epi32((uint8_t)v1, 0, 0, 0, 0, 0, 0, 0);
 		st_ = st >> 5, en_ = en >> 5;
 		pr = p + (size_t)r * n_col_ - st_;
+		__m256i xt1 = _mm256_loadu_si256((const __m256i*)((uint8_t*)&x[st_] - 1));
+		xt1 = _mm256_blendv_epi8(xt1, x1_, mask01_);
+		__m256i vt1 = _mm256_loadu_si256((const __m256i*)((uint8_t*)&v[st_] - 1));
+		vt1 = _mm256_blendv_epi8(vt1, v1_, mask01_);
 		for (t = st_; t <= en_; ++t) {
-			__m256i d, z, a, b, xt1, vt1, ut, tmp;
+			__m256i d, z, a, b, ut, tmp;
 
 			z = _mm256_add_epi8(_mm256_load_si256(&s[t]), qe2_);
 
-			xt1 = _mm256_load_si256(&x[t]);                // xt1 <- x[r-1][t..t+31]
-			xt1 = ksw_shiftl1_epi8(xt1, x1_, &x1_, mask16_, mask01_); // xt1 <- x[r-1][t-1..t+30]
-			vt1 = _mm256_load_si256(&v[t]);                // vt1 <- v[r-1][t..t+31]
-			vt1 = ksw_shiftl1_epi8(vt1, v1_, &v1_, mask16_, mask01_); // vt1 <- v[r-1][t-1..t+30]
+			/* xt1/vt1 hold x[r-1][t-1..t+30] / v[r-1][t-1..t+30],
+			 * loaded unaligned from one byte before chunk t (byte 0
+			 * is the previous chunk's byte 31). The load for chunk
+			 * t+1 must happen before this iteration stores x[t]/v[t]
+			 * (which would overwrite its byte 0 with the new row's
+			 * value), hence the pipeline: xt1/vt1 are preloaded for
+			 * st_ before the loop and refreshed at the top. Only the
+			 * first chunk needs byte 0 replaced by the boundary
+			 * carry x1_/v1_ (for st_ == 0 the preload reads the last
+			 * byte of the preceding array in the same allocation,
+			 * likewise replaced). */
+			__m256i nxt_x = zero_, nxt_v = zero_;
+			if (t < en_) {
+				nxt_x = _mm256_loadu_si256((const __m256i*)((uint8_t*)&x[t + 1] - 1));
+				nxt_v = _mm256_loadu_si256((const __m256i*)((uint8_t*)&v[t + 1] - 1));
+			}
 			a = _mm256_add_epi8(xt1, vt1);                 // a <- x[r-1][t-1..t+30] + v[r-1][t-1..t+30]
 
 			ut = _mm256_load_si256(&u[t]);           // ut <- u[t..t+31]
@@ -131,6 +168,7 @@ int ksw_gg2_avx2(void *km, int qlen, const uint8_t *query, int tlen, const uint8
 			d = _mm256_or_si256(d, _mm256_and_si256(flag16_, tmp));
 			_mm256_store_si256(&y[t], _mm256_and_si256(b, tmp));
 			_mm256_store_si256(&pr[t], d);
+			xt1 = nxt_x; vt1 = nxt_v;
 		}
 		if (r > 0) {
 			if (last_H0_t >= st0 && last_H0_t <= en0)
