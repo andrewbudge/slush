@@ -148,22 +148,37 @@ static int encode_ksw(const uint8_t *seq, size_t len, SlushAlphabet alpha,
     return 1;
 }
 
+/* Per-thread reusable encoded buffers for ksw2 calls. Alignment runs
+ * on many short candidate slices per query; malloc/free pairs per
+ * candidate were a visible share of search CPU in profiles. Freed by
+ * slush_align_thread_cleanup() at worker exit. */
+static __thread uint8_t *tls_qe, *tls_te, *tls_rq, *tls_rt;
+static __thread size_t tls_qe_cap, tls_te_cap, tls_rq_cap, tls_rt_cap;
+
+static inline uint8_t *tls_buf(uint8_t **buf, size_t *cap, size_t need) {
+    if (need > *cap) {
+        *buf = xrealloc(*buf, need);
+        *cap = need;
+    }
+    return *buf;
+}
+
 static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                           SlushAlphabet alpha, int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || n > INT32_MAX || m > INT32_MAX) return 0;
-    uint8_t *qe = xmalloc(n), *te = xmalloc(m);
+    uint8_t *qe = tls_buf(&tls_qe, &tls_qe_cap, n);
+    uint8_t *te = tls_buf(&tls_te, &tls_te_cap, m);
     int nsym;
     const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     /* ACGT fast path (U counts as T, matching pair_score); any
      * ambiguous nt byte falls back to scalar DP (return 0). */
-    if (!encode_ksw(q, n, alpha, 0, qe) || !encode_ksw(t, m, alpha, 0, te)) {
-        XFREE(qe); XFREE(te); return 0;
-    }
+    if (!encode_ksw(q, n, alpha, 0, qe) || !encode_ksw(t, m, alpha, 0, te))
+        return 0;
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
     int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
                             0, 5, band, &m_cig, &n_cig, &cig);
-    if (cig == NULL) { XFREE(qe); XFREE(te); return 0; }
+    if (cig == NULL) return 0;
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
     for (int i = 0; i < n_cig; i++) {
         int op = cig[i] & 0xF;
@@ -180,8 +195,6 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     }
     free(cig);
     finish_aln(out, score, matches, aln_len, qpos, tpos, 1, 1);
-    XFREE(qe);
-    XFREE(te);
     return aln_len != 0;
 }
 
@@ -230,7 +243,8 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
                               int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || alen == 0 || aq + alen > n || at + alen > m) return 0;
     if (n > INT32_MAX || m > INT32_MAX) return 0;
-    uint8_t *qe = xmalloc(n), *te = xmalloc(m);
+    uint8_t *qe = tls_buf(&tls_qe, &tls_qe_cap, n);
+    uint8_t *te = tls_buf(&tls_te, &tls_te_cap, m);
     int nsym;
     const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     int flag = KSW_EZ_GENERIC_SC | KSW_EZ_EXTZ_ONLY;
@@ -274,7 +288,8 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
     {
         size_t lq = aq, lt = at;
         if (lq > 0 && lt > 0) {
-            uint8_t *qrev = xmalloc(lq), *trev = xmalloc(lt);
+            uint8_t *qrev = tls_buf(&tls_rq, &tls_rq_cap, lq);
+            uint8_t *trev = tls_buf(&tls_rt, &tls_rt_cap, lt);
             for (size_t i = 0; i < lq; i++) qrev[i] = qe[aq - 1 - i];
             for (size_t i = 0; i < lt; i++) trev[i] = te[at - 1 - i];
             ksw_extz_t ez;
@@ -289,12 +304,8 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
                 t_start0 = at - tc;
                 free(ez.cigar);
             }
-            XFREE(qrev);
-            XFREE(trev);
         }
     }
-    XFREE(qe);
-    XFREE(te);
     finish_aln(out, iscore, matches, aln_len, q_end0 - q_start0,
                t_end0 - t_start0, q_start0 + 1, t_start0 + 1);
     return aln_len > 0;
@@ -385,12 +396,24 @@ void slush_align_thread_cleanup(void) {
     free(dir_buf);
     free(enc_q_buf);
     free(enc_t_buf);
+    free(tls_qe);
+    free(tls_te);
+    free(tls_rq);
+    free(tls_rt);
     score_buf = NULL;
     dir_buf = NULL;
     enc_q_buf = NULL;
     enc_t_buf = NULL;
+    tls_qe = NULL;
+    tls_te = NULL;
+    tls_rq = NULL;
+    tls_rt = NULL;
     buf_cap = 0;
     enc_cap = 0;
+    tls_qe_cap = 0;
+    tls_te_cap = 0;
+    tls_rq_cap = 0;
+    tls_rt_cap = 0;
 }
 
 static void finish_traceback(size_t i, size_t j, size_t q_end, size_t s_end,

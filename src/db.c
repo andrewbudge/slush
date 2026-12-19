@@ -304,18 +304,34 @@ static RefMeta get_ref_meta(const Db *db, uint32_t rid) {
     return m;
 }
 
-static uint64_t load_le(const uint8_t *p, unsigned n) {
-    uint64_t v = 0;
-    for (unsigned i = 0; i < n; i++) v |= (uint64_t)p[i] << (8 * i);
-    return v;
+/* Entry bytes are followed by the bucket table in the mapped file, so a
+ * fixed 8-byte read is always in-bounds; bits beyond the entry are
+ * masked off by entry_field. This turns the old byte loop into a
+ * single load and lets the compiler inline key comparison cheaply. */
+static inline uint64_t load_le(const uint8_t *p, unsigned n) {
+    uint64_t v = slush_rd64(p);
+    return n >= 8 ? v : v & ((1ULL << (8 * n)) - 1);
 }
 
-static void db_seed_entry(const Db *db, size_t i, size_t pref, uint64_t *key,
-                          uint32_t *rid, uint32_t *pos) {
+static inline void db_entry_words(const Db *db, size_t i, uint64_t *lo,
+                                  uint64_t *hi) {
     const uint8_t *p = db->map + db->seeds_off + i * db->entry_bytes;
-    unsigned lo_n = db->entry_bytes < 8 ? db->entry_bytes : 8;
-    uint64_t lo = load_le(p, lo_n);
-    uint64_t hi = db->entry_bytes > 8 ? load_le(p + 8, db->entry_bytes - 8) : 0;
+    unsigned eb = db->entry_bytes;
+    *lo = load_le(p, eb < 8 ? eb : 8);
+    *hi = eb > 8 ? load_le(p + 8, eb - 8) : 0;
+}
+
+static inline uint64_t db_seed_key(const Db *db, size_t i, size_t pref) {
+    uint64_t lo, hi;
+    db_entry_words(db, i, &lo, &hi);
+    uint64_t suffix = entry_field(lo, hi, 0, db->suffix_bits);
+    return ((uint64_t)pref << db->suffix_bits) | suffix;
+}
+
+static inline void db_seed_entry(const Db *db, size_t i, size_t pref,
+                                 uint64_t *key, uint32_t *rid, uint32_t *pos) {
+    uint64_t lo, hi;
+    db_entry_words(db, i, &lo, &hi);
     uint64_t suffix = entry_field(lo, hi, 0, db->suffix_bits);
     *rid = (uint32_t)entry_field(lo, hi, db->suffix_bits, db->rid_bits);
     *pos = (uint32_t)entry_field(lo, hi, db->suffix_bits + db->rid_bits,
@@ -1054,16 +1070,40 @@ typedef struct {
     int32_t score;
     SlushAlignment aln;
     size_t rlen;
+    double cov;   /* containment: coverage of the shorter sequence */
+    double rank;  /* qcov * tcov * pident^2 (balanced coverage/identity) */
 } DbHit;
 
+/* Containment coverage: fraction of the shorter sequence aligned.
+ * A long query containing a complete reference gene (contig -> CDS)
+ * is judged on target coverage; a short query that is a fragment of a
+ * longer reference (partial ORF/contig edge -> full CDS) is judged on
+ * query coverage. Both are the same rule: cover the shorter side. */
+static double db_containment(const SlushAlignment *a, size_t qlen, size_t rlen) {
+    return qlen < rlen ? slush_aln_qcov(a, qlen) : slush_aln_tcov(a, rlen);
+}
+
+/* Ranking score within a containment tier. qcov*tcov*pident^2 equals
+ * (matches / sqrt(qlen*rlen))^2 for ungapped alignments: alignment
+ * span normalized by both sequence lengths and weighted by identity.
+ * The product prevents a short decoy fully covered by one fragment of
+ * a long query from outranking a balanced match, which single-side
+ * containment alone does. */
+static double db_rank_score(const SlushAlignment *a, size_t qlen, size_t rlen) {
+    double pi = slush_aln_pident(a);
+    return slush_aln_qcov(a, qlen) * slush_aln_tcov(a, rlen) * pi * pi;
+}
+
 static int cmp_dbhit(const void *a, const void *b) {
-    /* Containment semantics: rank by ref coverage first (a fully
-     * contained gene beats a longer partial flank-donor alignment),
-     * then identity, then score. slush_aln_tcov needs rlen, carried
-     * in the hit. */
+    /* Near-complete coverage of the shorter sequence (>=95%, whether
+     * the query is contained in a longer ref or a full ref gene sits
+     * in a contig) forms the top tier; partial local hits follow.
+     * Within a tier rank by balanced coverage*identity, then identity
+     * and alignment score. */
     const DbHit *x = a, *y = b;
-    double tx = slush_aln_tcov(&x->aln, x->rlen), ty = slush_aln_tcov(&y->aln, y->rlen);
-    if (tx != ty) return tx > ty ? -1 : 1;
+    int fx = x->cov >= 95.0, fy = y->cov >= 95.0;
+    if (fx != fy) return fx ? -1 : 1;
+    if (x->rank != y->rank) return x->rank > y->rank ? -1 : 1;
     double px = slush_aln_pident(&x->aln), py = slush_aln_pident(&y->aln);
     if (px != py) return px > py ? -1 : 1;
     if (x->aln.score != y->aln.score) return x->aln.score > y->aln.score ? -1 : 1;
@@ -1071,11 +1111,17 @@ static int cmp_dbhit(const void *a, const void *b) {
 }
 
 /* Two-tier hit classification shared by the gg2, extz and scalar
- * confirm paths: 'A' at >=80% ref coverage, 'F' at >=40%, else 0. */
-static char db_classify(double pi, double tc, double gate) {
+ * confirm paths: 'A' when >=80% of the reference is covered (full
+ * gene), 'F' when either the reference >=40% is covered or, for a
+ * query shorter than the reference, >=40% of the query is contained
+ * (partial gene/ORF fragment). Minimum alignment length and identity
+ * gate noise on tiny local overlaps. */
+static char db_classify(double pi, double tc, double cov, double aln_len,
+                        double gate) {
     if (pi + 1e-12 < gate) return 0;
+    if (aln_len < 30.0) return 0;
     if (tc >= 80.0) return 'A';
-    if (tc >= 40.0) return 'F';
+    if (cov >= 40.0) return 'F';
     return 0;
 }
 
@@ -1128,14 +1174,22 @@ typedef struct {
 } DbQuery;
 
 typedef struct {
+    char *buf;
+    size_t len;
+} DbOutChunk;
+
+typedef struct {
     const Db *db;
     const SlushConfig *cfg;
     const DbQuery *batch;
-    size_t first, last;
+    size_t nb, nchunks, chunk;
+    _Atomic size_t next;
+    DbOutChunk *out;
+} DbBatch;
+
+typedef struct {
+    DbBatch *batch;
     int worker, nworkers;
-    FILE *mem;
-    char *buf;
-    size_t buflen;
     Hit *hits;
     size_t hits_cap;
     Group *groups;
@@ -1149,16 +1203,16 @@ typedef struct {
     uint64_t cand_sum, hit_sum;
 } DbWorker;
 
-static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, size_t qlen) {
-    const Db *db = w->db;
-    const SlushConfig *cfg = w->cfg;
+static void db_process_query(DbWorker *w, FILE *out, const char *qid,
+                             const uint8_t *norm, size_t qlen) {
+    const Db *db = w->batch->db;
+    const SlushConfig *cfg = w->batch->cfg;
     /* Identity gate default by alphabet: nt species-level hits sit at
      * >=95% identity, protein orthologs at ~90% nominal identity align
      * at ~91% pident — a uniform 90 gate cut half of aa90s (measured).
      * Explicit --min-pident always wins. */
     const double min_pident = cfg->min_pident >= 0 ? cfg->min_pident
         : (db->p.alphabet == SLUSH_ALPHA_PROTEIN ? 70.0 : 90.0);
-    FILE *out = w->mem;
     if (norm == NULL || qlen < (size_t)db->p.k) {
         fprintf(out, "U\t%s\t\t\t0\t0\t%zu\t0\t0.00\t0\t0.00\t0.00\t0\t0\t0\t0\t0\n", qid, qlen);
         return;
@@ -1172,12 +1226,21 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         size_t pref = db_seed_prefix(lookup, db->code_mode, db->key_bits,
                                      db->bucket_bits);
         size_t lo = (size_t)slush_rd64(db->map + db->buckets_off + pref * 8);
-        size_t hi = (size_t)slush_rd64(db->map + db->buckets_off + (pref + 1) * 8);
-        for (size_t e = lo; e < hi; e++) {
+        size_t end = (size_t)slush_rd64(db->map + db->buckets_off + (pref + 1) * 8);
+        /* Buckets hold ~500 entries sorted by full key; binary-search to
+         * the first matching key instead of decoding the whole bucket for
+         * every query minimizer (was ~85% of protein search CPU). */
+        size_t bhi = end;
+        while (lo < bhi) {
+            size_t mid = lo + (bhi - lo) / 2;
+            if (db_seed_key(db, mid, pref) < lookup) lo = mid + 1;
+            else bhi = mid;
+        }
+        for (size_t e = lo; e < end; e++) {
             uint64_t skey;
             uint32_t srid, spos;
             db_seed_entry(db, e, pref, &skey, &srid, &spos);
-            if (skey != lookup) continue;
+            if (skey != lookup) break;
             if (nhits_q == w->hits_cap) {
                 w->hits_cap = w->hits_cap ? w->hits_cap * 2 : 4096;
                 w->hits = xrealloc(w->hits, w->hits_cap * sizeof(Hit));
@@ -1390,21 +1453,24 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
             if (have) {
                 double pi = slush_aln_pident(&aln);
                 double tc = slush_aln_tcov(&aln, rlen);
+                double cov = db_containment(&aln, qlen, rlen);
                 /* Two-tier acceptance: the tight-slice global alignment
                  * can overextend into slice flanks (forced end gaps
-                 * depress pident and inflate tcov), so it may only
+                 * depress pident and inflate coverage), so it may only
                  * pass outright at high identity; borderline results
                  * go through the anchor-extension confirm below, which
                  * ends at the true alignment boundary. */
                 double tight_gate = min_pident > 80.0 ? min_pident : 80.0;
-                char status = db_classify(pi, tc, tight_gate);
+                char status = db_classify(pi, tc, cov, (double)aln.aln_len, tight_gate);
                 if (status != 0) {
-                    /* Tight-slice underestimate: a passing tcov here is
-                     * a true pass (slice coverage <= full coverage). */
+                    /* Tight-slice underestimate: a passing containment
+                     * here is a true pass (slice coverage <= full). */
                     passing[n_pass].status = status;
                     passing[n_pass].rid = rid;
                     passing[n_pass].aln = aln;
                     passing[n_pass].rlen = rlen;
+                    passing[n_pass].cov = cov;
+                    passing[n_pass].rank = db_rank_score(&aln, qlen, rlen);
                     n_pass++;
                     continue;
                 }
@@ -1412,7 +1478,7 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
                  * may underestimate (seed insets, indel-segmented
                  * diagonals) — confirm with the margin LOCAL path
                  * below. Clear failures skip the scalar work. */
-                if (!(pi >= min_pident - 30.0 && tc >= 10.0))
+                if (!(pi >= min_pident - 30.0 && cov >= 10.0))
                     continue;
             }
         }
@@ -1467,12 +1533,15 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
             if (have_ext) {
                 double pi = slush_aln_pident(&xaln);
                 double tc = slush_aln_tcov(&xaln, rlen);
-                char status = db_classify(pi, tc, min_pident);
+                double cov = db_containment(&xaln, qlen, rlen);
+                char status = db_classify(pi, tc, cov, (double)xaln.aln_len, min_pident);
                 if (status != 0) {
                     passing[n_pass].status = status;
                     passing[n_pass].rid = rid;
                     passing[n_pass].aln = xaln;
                     passing[n_pass].rlen = rlen;
+                    passing[n_pass].cov = cov;
+                    passing[n_pass].rank = db_rank_score(&xaln, qlen, rlen);
                     n_pass++;
                     continue;
                 }
@@ -1490,12 +1559,15 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
         db_remap_fwd(&aln, qs, ts);
         double pi = slush_aln_pident(&aln);
         double tc = slush_aln_tcov(&aln, rlen);
-        char status = db_classify(pi, tc, min_pident);
+        double cov = db_containment(&aln, qlen, rlen);
+        char status = db_classify(pi, tc, cov, (double)aln.aln_len, min_pident);
         if (status == 0) continue;
         passing[n_pass].status = status;
         passing[n_pass].rid = rid;
         passing[n_pass].aln = aln;
         passing[n_pass].rlen = rlen;
+        passing[n_pass].cov = cov;
+        passing[n_pass].rank = db_rank_score(&aln, qlen, rlen);
         n_pass++;
     }
     XFREE(started);
@@ -1511,16 +1583,35 @@ static void db_process_query(DbWorker *w, const char *qid, const uint8_t *norm, 
     XFREE(passing);
 }
 
+/* Small chunks pulled from a shared counter keep workers balanced when
+ * query lengths vary widely (nucleotide contigs from 0.5 to 300 kb):
+ * contiguous per-worker ranges left most threads idle behind one long
+ * contig. Results are stored per chunk and concatenated in input order. */
+#define DB_WORK_CHUNK 64u
+
 static void *db_worker_main(void *arg) {
     DbWorker *w = arg;
+    DbBatch *b = w->batch;
     slush_bind_worker(w->worker, w->nworkers);
-    w->mem = open_memstream(&w->buf, &w->buflen);
-    if (w->mem == NULL) slush_die("cannot create per-thread output buffer");
-    for (size_t i = w->first; i < w->last; i++) {
-        const DbQuery *q = &w->batch[i];
-        db_process_query(w, q->qid, q->norm, q->qlen);
+    for (;;) {
+        size_t c = atomic_fetch_add_explicit(&b->next, 1, memory_order_relaxed);
+        if (c >= b->nchunks) break;
+        size_t first = c * b->chunk;
+        size_t last = first + b->chunk;
+        if (last > b->nb) last = b->nb;
+        char *buf = NULL;
+        size_t len = 0;
+        FILE *mem = open_memstream(&buf, &len);
+        if (mem == NULL) slush_die("cannot create per-chunk output buffer");
+        for (size_t i = first; i < last; i++) {
+            const DbQuery *q = &b->batch[i];
+            db_process_query(w, mem, q->qid, q->norm, q->qlen);
+        }
+        fflush(mem);
+        fclose(mem);
+        b->out[c].buf = buf;
+        b->out[c].len = len;
     }
-    fflush(w->mem);
     slush_align_thread_cleanup();
     return NULL;
 }
@@ -1548,10 +1639,13 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
     DbQuery *batch = xmalloc(BATCH * sizeof(DbQuery));
     DbWorker *workers = xcalloc((size_t)nthreads, sizeof(DbWorker));
     pthread_t *tids = xmalloc((size_t)nthreads * sizeof(pthread_t));
-    for (int i = 0; i < nthreads; i++) {
-        workers[i].db = &db;
-        workers[i].cfg = cfg;
-    }
+
+    DbOutChunk *chunks = NULL;
+    size_t chunks_cap = 0;
+    DbBatch bstate;
+    bstate.db = &db;
+    bstate.cfg = cfg;
+    bstate.chunk = DB_WORK_CHUNK;
 
     uint64_t nqueries = 0, nhits = 0, ncands = 0;
     slush_status_start("queries", "hits", "q");
@@ -1568,29 +1662,33 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
         } while (nb < BATCH && (rc = kseq_read(ks)) >= 0);
         nqueries += nb;
         size_t nt = (size_t)nthreads < nb ? (size_t)nthreads : nb;
+        size_t nchunks = (nb + DB_WORK_CHUNK - 1) / DB_WORK_CHUNK;
+        if (nchunks > chunks_cap) {
+            chunks_cap = nchunks;
+            chunks = xrealloc(chunks, chunks_cap * sizeof(DbOutChunk));
+        }
+        memset(chunks, 0, nchunks * sizeof(DbOutChunk));
+        bstate.batch = batch;
+        bstate.nb = nb;
+        bstate.nchunks = nchunks;
+        bstate.out = chunks;
+        atomic_store_explicit(&bstate.next, 0, memory_order_relaxed);
         for (size_t i = 0; i < nt; i++) {
             DbWorker *w = &workers[i];
-            w->mem = NULL;
-            w->buf = NULL;
-            w->buflen = 0;
             w->cand_sum = 0;
             w->hit_sum = 0;
-            w->batch = batch;
-            w->first = i * nb / nt;
-            w->last = (i + 1) * nb / nt;
+            w->batch = &bstate;
             w->worker = (int)i; w->nworkers = (int)nt;
             slush_spawn(&tids[i], db_worker_main, w);
         }
         for (size_t i = 0; i < nt; i++) pthread_join(tids[i], NULL);
         for (size_t i = 0; i < nt; i++) {
-            DbWorker *w = &workers[i];
-            if (w->buflen != 0) fwrite(w->buf, 1, w->buflen, out);
-            ncands += w->cand_sum;
-            nhits += w->hit_sum;
-            fclose(w->mem);
-            free(w->buf);
-            w->buf = NULL;
-            w->mem = NULL;
+            ncands += workers[i].cand_sum;
+            nhits += workers[i].hit_sum;
+        }
+        for (size_t c = 0; c < nchunks; c++) {
+            if (chunks[c].len != 0) fwrite(chunks[c].buf, 1, chunks[c].len, out);
+            free(chunks[c].buf);
         }
         for (size_t i = 0; i < nb; i++) {
             XFREE(batch[i].qid);
@@ -1610,6 +1708,7 @@ int slush_cmd_search_db(const SlushConfig *cfg) {
         XFREE(workers[i].rcbuf);
         XFREE(workers[i].rbuf);
     }
+    XFREE(chunks);
     XFREE(workers);
     XFREE(tids);
     XFREE(batch);
