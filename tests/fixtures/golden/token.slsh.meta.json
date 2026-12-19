@@ -1,7 +1,7 @@
 {
   "format_version": 17,
   "tool": "slush",
-  "tool_version": "0.1.0",
+  "tool_version": "0.2.0",
   "n_refs": 3,
   "params": {"kmer": 4, "bins": 256, "bucket_bits": 12, "alphabet": "protein", "canonical": false},
   "components": {"index": "token.slsh", "seqpt": false, "seqs": false}

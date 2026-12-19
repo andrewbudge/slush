@@ -1,7 +1,7 @@
 {
   "format_version": 17,
   "tool": "slush",
-  "tool_version": "0.1.0",
+  "tool_version": "0.2.0",
   "n_refs": 2,
   "params": {"kmer": 8, "bins": 256, "bucket_bits": 12, "alphabet": "nucleotide", "canonical": true},
   "components": {"index": "nt.slsh", "seqpt": false, "seqs": false}

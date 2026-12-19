@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to slush are documented here. Format versions are
+`.slsh` (`PLSH_VERSION`) and `.slshdb` (`DB_VERSION`).
+
+## [0.2.0] - 2026-12-19
+
+### Breaking changes
+
+- `.slsh` format bumped from v15 (0.1.0) to v17: sketch switched to 8-bit
+  bins with 4-bin bands (v17), and v16 made `.slsh` compare-only. Indexes
+  built by 0.1.0 are incompatible and must be rebuilt with `index`.
+- `search` no longer accepts a `.slsh` index. Sketch-only queries against
+  `.slsh` use `compare`; alignment search now runs against a `.slshdb`
+  database built with the new `createdb` command.
+- Removed the legacy `.slsh` bundle sidecars (`.seqpt`, `.seqs`).
+- `--bucket-bits` on `index` now defaults adaptively by reference count
+  (clamped 12..24) instead of a fixed profile default.
+
+### Added
+
+- New `createdb` command building positional-seed databases (`.slshdb`
+  v4, with compressed reference sequences) for alignment `search`.
+- DB search: seed chaining with banded ksw2 gg2 alignment and anchor
+  extension candidate confirmation, alphabet-specific default identity
+  gates (`--min-pident` unset defaults to 90 nucleotide / 70 protein),
+  bounded repetitive-seed chaining, and linear-time minimizer selection.
+- `--threads N` option on all commands (default `min(cpus, 8)`, honoring
+  `SLUSH_THREADS`); `index` and `createdb` builds are threaded and remain
+  byte-identical across thread counts.
+- Progress status lines during `index` and `createdb`.
+- Alignment equivalence fuzzing in the sketch test suite.
+
+### Fixed
+
+- Heap overflow in the `anchor_diagonal` vote table.
+- Reverse-complement groups in DB search being blocked by failed forward
+  chains.
+
+### Changed
+
+- Dropped unused vendored dependencies; the Makefile now uses generated
+  depfiles. Build now requires zlib and zstd development libraries.
+- Reduced per-query allocations in the search paths and refined
+  containment ranking for DB search.
+
+## [0.1.0] - 2026-12-14
+
+First release: alignment-free protein search over binned MinHash sketches
+and bucket-indexed LSH postings, written in C (`index`, `info`, `compare`,
+and sketch-plus-alignment `search` over `.slsh` v15 bundles).

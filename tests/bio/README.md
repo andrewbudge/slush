@@ -5,7 +5,7 @@ metagenome and scores the hits against the golden BAM truth.
 
 Dataset: `dev/bio` by default (gitignored) or `SLUSH_BIO_DATA`. Expected layout:
 
-- `refs.faa` – reference CDS sequences (the harness builds the v16
+- `refs.faa` – reference CDS sequences (the harness builds the v17
   `.slsh` compare index and the `.slshdb` search database from it)
 - `reads.fq.gz` – nanopore reads
 - `truth.bam` – golden BAM placements

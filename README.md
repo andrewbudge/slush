@@ -8,20 +8,27 @@ bucket-indexed LSH postings, written in C.
 ## Usage
 
 ```
-slush index   INPUT.fasta OUTPUT.slsh            [options]
-slush info    INDEX.slsh
-slush compare QUERIES.faa INDEX.slsh [OUT.tsv]   [options]
-slush search  QUERIES.faa INDEX.slsh [OUT.tsv]   [options]
+slush index    INPUT.fasta OUTPUT.slsh            [options]
+slush createdb INPUT.fasta OUTPUT.slshdb          [options]
+slush info     INDEX.slsh
+slush compare  QUERIES.faa INDEX.slsh [OUT.tsv]   [options]
+slush search   QUERIES.faa DB.slshdb  [OUT.tsv]   [options]
 ```
 
-- `index` builds a sketch index from a reference FASTA.
+- `index` builds a sketch index (`.slsh`) from a reference FASTA.
+- `createdb` builds a positional-seed database (`.slshdb`) from a reference FASTA.
 - `info` prints index metadata and parameters.
-- `compare` does a fast sketch-only search (no alignment).
-- `search` adds alignment verification of the candidates.
+- `compare` does a fast sketch-only search against a `.slsh` index (no alignment).
+- `search` does alignment search against a `.slshdb` database; `.slsh` indexes are compare-only.
+
+Index and database formats are not stable yet: rebuild indexes/databases when upgrading (currently `.slsh` v17, `.slshdb` v4). See `CHANGELOG.md`.
 
 Run `slush <command> --help` for command-specific options.
 
 ## Build
+
+Requires a C11 compiler, pthread, zlib, and zstd (e.g. `build-essential
+zlib1g-dev libzstd-dev` on Debian/Ubuntu).
 
 ```
 make

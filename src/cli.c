@@ -3,8 +3,9 @@
  * Interface (mmseqs2 style):
  *   slush index   INPUT.fasta  OUTPUT.slsh  [flags]
  *   slush info    INDEX.slsh
+ *   slush createdb INPUT.fasta OUTPUT.slshdb  [flags]
  *   slush compare QUERIES.faa  INDEX.slsh  [OUT.tsv]  [flags]
- *   slush search  QUERIES.faa  INDEX.slsh  [OUT.tsv]  [flags]
+ *   slush search  QUERIES.faa  DB.slshdb  [OUT.tsv]  [flags]
  */
 #include "cli.h"
 
@@ -26,7 +27,7 @@ static void usage(FILE *out) {
         "  createdb INPUT.fasta  OUTPUT.slshdb  build positional-seed database\n"
         "  info    INDEX.slsh                 print index metadata and parameters\n"
         "  compare QUERIES.faa  INDEX.slsh [OUT.tsv]  sketch-only search\n"
-        "  search  QUERIES.faa  INDEX.slsh|DB.slshdb [OUT.tsv]  alignment search\n"
+        "  search  QUERIES.faa  DB.slshdb [OUT.tsv]  alignment search\n"
         "\n"
         "Run 'slush <command> --help' for command-specific options.\n",
         out);
@@ -100,7 +101,7 @@ static void usage_compare(FILE *out) {
 
 static void usage_search(FILE *out) {
     fputs(
-        "usage: slush search QUERIES.faa INDEX.slsh [OUT.tsv] [options]\n"
+        "usage: slush search QUERIES.faa DB.slshdb [OUT.tsv] [options]\n"
         "\n"
         "  --header-format FMT   FASTA header parsing: pipe or token (default: token)\n"
         "  --sketch-score N      minimum sketch score threshold (default: 25)\n"

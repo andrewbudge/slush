@@ -6,7 +6,7 @@ SLUSH=${SLUSH:-./slush}
 G=tests/fixtures/golden
 mkdir -p "$G"
 
-# --- committed fixture indexes (v16 compare-only .slsh) ---
+# --- committed fixture indexes (v17 compare-only .slsh) ---
 "$SLUSH" index --header-format pipe --bucket-bits 12 tests/fixtures/refs.faa tests/fixtures/small.slsh 2>/dev/null
 "$SLUSH" index --header-format pipe --profile nucleotide --bucket-bits 12 tests/fixtures/nt.faa tests/fixtures/nt.slsh 2>/dev/null
 

@@ -5,7 +5,7 @@
  * core module. Flag spelling/order lives only in cli.c, so the planned flag
  * redesign touches no kernel code. */
 
-#define SLUSH_VERSION "0.1.0"
+#define SLUSH_VERSION "0.2.0"
 
 typedef enum {
     SLUSH_CMD_NONE = 0,

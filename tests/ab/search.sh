@@ -18,7 +18,7 @@ run() {
     echo "search ok: $name"
 }
 
-# compare (sketch-only, .slsh v16)
+# compare (sketch-only, .slsh v17)
 run compare-pipe-small "$G/compare-pipe-small.tsv" \
     "$SLUSH" compare --header-format pipe tests/fixtures/queries.faa tests/fixtures/small.slsh
 run compare-token-small "$G/compare-token-small.tsv" \
