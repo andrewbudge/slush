@@ -11,7 +11,14 @@ LDLIBS      += $(ZSTD_LIBS)
 
 # SIMD alignment: ksw2 (minimap2's SSE2 kernel) is the default backend.
 # Scalar DP handles local mode, nucleotide, and over-budget cases.
-KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c deps/ksw2_extz2_sse.c
+# The AVX2 gg2 kernel is runtime-dispatched in src/align.c and must
+# never leak into the global flags: only its TU gets -mavx2 (x86 only;
+# elsewhere the TU compiles to a stub returning "unavailable").
+KSW2_SRCS = deps/ksw2_gg2.c deps/ksw2_gg2_sse.c deps/ksw2_extz2_sse.c deps/ksw2_gg2_avx2.c
+UNAME_M := $(shell uname -m)
+ifneq ($(filter $(UNAME_M),i386 i486 i586 i686 x86_64 amd64),)
+deps/ksw2_gg2_avx2.o: CFLAGS += -mavx2
+endif
 KSW2_OBJS = $(KSW2_SRCS:.c=.o)
 
 CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c src/db.c

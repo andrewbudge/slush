@@ -110,6 +110,19 @@ static const int8_t NT_MAT5[25] = {
     2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
 };
 
+/* AVX2 gg2 kernel availability: resolved once (runtime CPUID via
+ * __builtin_cpu_supports), never via compile-time -march, so release
+ * binaries stay portable. SLUSH_NO_AVX2=1 forces the SSE2 kernel
+ * (golden A/B checks and non-AVX2 hosts). */
+static int avx2_gg2_ok = 0;
+static pthread_once_t avx2_once = PTHREAD_ONCE_INIT;
+static void init_avx2_gg2(void) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
+    avx2_gg2_ok = __builtin_cpu_supports("avx2") && getenv("SLUSH_NO_AVX2") == NULL;
+#endif
+}
+
 /* Scoring matrix for an alphabet: protein uses the lazily built
  * 27-symbol BLOSUM62 matrix, nucleotide the fixed 5-symbol one. */
 static const int8_t *ksw_matrix_for(SlushAlphabet alpha, int *nsym) {
@@ -176,8 +189,12 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
         return 0;
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
-    int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
-                            0, 5, band, &m_cig, &n_cig, &cig);
+    pthread_once(&avx2_once, init_avx2_gg2);
+    int score = avx2_gg2_ok
+        ? ksw_gg2_avx2(NULL, (int)n, qe, (int)m, te, nsym, mat,
+                       0, 5, band, &m_cig, &n_cig, &cig)
+        : ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
+                      0, 5, band, &m_cig, &n_cig, &cig);
     if (cig == NULL) return 0;
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
     for (int i = 0; i < n_cig; i++) {
