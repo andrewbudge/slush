@@ -110,6 +110,19 @@ static const int8_t NT_MAT5[25] = {
     2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
 };
 
+/* AVX2 kernel availability (gg2 + extz2): resolved once (runtime
+ * CPUID via __builtin_cpu_supports), never via compile-time -march,
+ * so release binaries stay portable. SLUSH_NO_AVX2=1 forces the
+ * SSE2 kernels (golden A/B checks and non-AVX2 hosts). */
+static int avx2_ok = 0;
+static pthread_once_t avx2_once = PTHREAD_ONCE_INIT;
+static void init_avx2_caps(void) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
+    avx2_ok = __builtin_cpu_supports("avx2") && getenv("SLUSH_NO_AVX2") == NULL;
+#endif
+}
+
 /* Scoring matrix for an alphabet: protein uses the lazily built
  * 27-symbol BLOSUM62 matrix, nucleotide the fixed 5-symbol one. */
 static const int8_t *ksw_matrix_for(SlushAlphabet alpha, int *nsym) {
@@ -176,8 +189,12 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
         return 0;
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
-    int score = ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
-                            0, 5, band, &m_cig, &n_cig, &cig);
+    pthread_once(&avx2_once, init_avx2_caps);
+    int score = avx2_ok
+        ? ksw_gg2_avx2(NULL, (int)n, qe, (int)m, te, nsym, mat,
+                       0, 5, band, &m_cig, &n_cig, &cig)
+        : ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
+                      0, 5, band, &m_cig, &n_cig, &cig);
     if (cig == NULL) return 0;
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
     for (int i = 0; i < n_cig; i++) {
@@ -248,6 +265,7 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
     int nsym;
     const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     int flag = KSW_EZ_GENERIC_SC | KSW_EZ_EXTZ_ONLY;
+    pthread_once(&avx2_once, init_avx2_caps);
     /* Ambiguous nt bytes become the neutral wildcard symbol (row 4 of
      * NT_MAT5 is all-zero): score 0 against anything, unlike the gg2
      * path which refuses ambiguous slices entirely. Encoding with
@@ -273,8 +291,12 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
             /* Z-drop disabled: confirm extensions must cross diverged
              * segments inside the chain span (the case scalar LOCAL
              * rescued); EXTZ_ONLY ends at the max-score endpoint. */
-            ksw_extz2_sse(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
-                          (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            if (avx2_ok)
+                ksw_extz2_avx2(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
+                               (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            else
+                ksw_extz2_sse(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
+                              (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
             if (ez.cigar != NULL) {
                 size_t qc = 0, tc = 0;
                 extz_decode(qe, aq + alen, te, at + alen, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
@@ -295,8 +317,12 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
             ksw_extz_t ez;
             memset(&ez, 0, sizeof(ez));
             int w = band < 0 ? -1 : band + (int)(lq > lt ? lq - lt : lt - lq);
-            ksw_extz2_sse(NULL, (int)lq, qrev, (int)lt, trev,
-                          (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            if (avx2_ok)
+                ksw_extz2_avx2(NULL, (int)lq, qrev, (int)lt, trev,
+                               (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
+            else
+                ksw_extz2_sse(NULL, (int)lq, qrev, (int)lt, trev,
+                              (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
             if (ez.cigar != NULL) {
                 size_t qc = 0, tc = 0;
                 extz_decode(qrev, 0, trev, 0, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
@@ -414,6 +440,9 @@ void slush_align_thread_cleanup(void) {
     tls_te_cap = 0;
     tls_rq_cap = 0;
     tls_rt_cap = 0;
+    ksw_gg2_sse_cleanup();
+    ksw_gg2_avx2_cleanup();
+    ksw_extz2_avx2_cleanup();
 }
 
 static void finish_traceback(size_t i, size_t j, size_t q_end, size_t s_end,
