@@ -3,6 +3,21 @@
 All notable changes to slush are documented here. Format versions are
 `.slsh` (`PLSH_VERSION`) and `.slshdb` (`DB_VERSION`).
 
+## [Unreleased]
+
+### Breaking changes
+
+- `.slsh` format bumped from v17 to v18: band and exact postings are now
+  bit-packed (key suffix below the bucket prefix + ref id, sized to the
+  ref count) instead of fixed 8/12-byte entries — typically 4/8 bytes,
+  shrinking indexes by roughly a quarter at poster-catalog scale.
+- `.slshdb` format bumped from v4 to v5: seed entries form one
+  continuous LSB-first bitstream with no per-entry byte padding
+  (entry `i` starts at bit `i * entry_bits`).
+
+Both formats are accuracy-neutral: rebuild indexes/databases with
+`index`/`createdb`; golden TSV outputs are unchanged.
+
 ## [0.2.0] - 2026-12-19
 
 ### Breaking changes

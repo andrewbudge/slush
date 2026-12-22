@@ -21,7 +21,7 @@ slush search   QUERIES.faa DB.slshdb  [OUT.tsv]   [options]
 - `compare` does a fast sketch-only search against a `.slsh` index (no alignment).
 - `search` does alignment search against a `.slshdb` database; `.slsh` indexes are compare-only.
 
-Index and database formats are not stable yet: rebuild indexes/databases when upgrading (currently `.slsh` v17, `.slshdb` v4). See `CHANGELOG.md`.
+Index and database formats are not stable yet: rebuild indexes/databases when upgrading (currently `.slsh` v18, `.slshdb` v5). See `CHANGELOG.md`.
 
 Run `slush <command> --help` for command-specific options.
 

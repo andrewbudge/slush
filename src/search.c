@@ -91,8 +91,8 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
     /* Phase 1: resolve every bucket range and prefetch all postings
      * starts up front — the previous one-entry-ahead prefetch never
      * overlapped the ~100 ns random-access latency (cachegrind: 90% of
-     * D1 misses in prange/pkey over the mmap'd tables). nkeys <= 1024
-     * (v17 bands at bins=4096). */
+     * D1 misses in prange/postings over the mmap'd tables). nkeys <= 1024
+     * (v18 bands at bins=4096). */
     size_t los[SLUSH_MAX_BANDS], his[SLUSH_MAX_BANDS];
     for (size_t j = 0; j < nkeys; j++) {
         slush_prange(table, keys[j], &los[j], &his[j]);
@@ -101,10 +101,12 @@ static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
     }
     for (size_t j = 0; j < nkeys; j++) {
         size_t lo = los[j], hi = his[j];
+        /* Entries in this bucket share the key prefix, so compare the
+         * stored suffix against the query key's suffix. */
+        uint64_t want_suffix = (uint64_t)keys[j] & slush_post_suffix_mask(table);
         for (size_t i = lo; i < hi; i++) {
-            if (table->entry_size == 8 && slush_pkey_at(table, i) != keys[j]) continue;
-            if (table->entry_size == 12 && slush_ekey_at(table, i) != keys[j]) continue;
-            uint32_t rid = slush_ref_at(table, i);
+            if (slush_post_suffix(table, i) != want_suffix) continue;
+            uint32_t rid = slush_post_rid(table, i);
             if (!dedup_insert(dedup, rid, rids, nrids)) continue;
             if (nrids == cap) {
                 cap = cap ? cap * 2 : 64;
@@ -183,9 +185,10 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
     uint64_t key = slush_exact_key(norm, qlen, sp);
     size_t lo, hi;
     slush_prange(&idx->exact, key, &lo, &hi);
+    uint64_t want_suffix = key & slush_post_suffix_mask(&idx->exact);
     for (size_t i = lo; i < hi; i++) {
-        if (slush_ekey_at(&idx->exact, i) != key) continue;
-        uint32_t rid = slush_ref_at(&idx->exact, i);
+        if (slush_post_suffix(&idx->exact, i) != want_suffix) continue;
+        uint32_t rid = slush_post_rid(&idx->exact, i);
         uint32_t rlen = 0;
         if (slush_index_ref_len(idx, rid, &rlen) == 0 && rlen == qlen) {
             char *bid = NULL, *acc = NULL;

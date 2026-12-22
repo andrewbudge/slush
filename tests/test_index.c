@@ -1,4 +1,4 @@
-/* v17 loader validation and read-only postings checks. */
+/* v18 loader validation and read-only postings checks. */
 #include "test.h"
 #include "test_golden.h"
 
@@ -38,10 +38,11 @@ static void test_small_index(void) {
     size_t lo, hi;
     for (size_t j = 0; j < 64; j++) {
         slush_prange(&idx.bands, keys[j], &lo, &hi);
+        uint64_t want = keys[j] & slush_post_suffix_mask(&idx.bands);
         int have0 = 0, have1 = 0;
         for (size_t i = lo; i < hi; i++) {
-            if (slush_pkey_at(&idx.bands, i) != keys[j]) continue;
-            uint32_t rid = slush_ref_at(&idx.bands, i);
+            if (slush_post_suffix(&idx.bands, i) != want) continue;
+            uint32_t rid = slush_post_rid(&idx.bands, i);
             if (rid == 0) have0 = 1;
             if (rid == 1) have1 = 1;
         }
@@ -50,10 +51,11 @@ static void test_small_index(void) {
 
     uint64_t exact = parse_hex_u64(field(golden_text(), "protein.exact_key"));
     slush_prange(&idx.exact, exact, &lo, &hi);
+    uint64_t ewant = exact & slush_post_suffix_mask(&idx.exact);
     int have0 = 0, have1 = 0;
     for (size_t i = lo; i < hi; i++) {
-        if (slush_ekey_at(&idx.exact, i) != exact) continue;
-        uint32_t rid = slush_ref_at(&idx.exact, i);
+        if (slush_post_suffix(&idx.exact, i) != ewant) continue;
+        uint32_t rid = slush_post_rid(&idx.exact, i);
         if (rid == 0) have0 = 1;
         if (rid == 1) have1 = 1;
     }

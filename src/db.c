@@ -1,8 +1,8 @@
-/* .slshdb: positional-seed database (format v4).
+/* .slshdb: positional-seed database (format v5).
  *
  * Layout (all little-endian, 128-byte header):
- *   header   magic "PLSHDB04", version, alphabet, k, w, canonical,
- *            bucket_bits, pack_bits, entry_bytes, key_bits, code_mode,
+ *   header   magic "PLSHDB05", version, alphabet, k, w, canonical,
+ *            bucket_bits, pack_bits, reserved(0), key_bits, code_mode,
  *            entry_bits, rid_bits, pos_bits, suffix_bits,
  *            nrefs, nseeds, section offsets (seqs, seeds, buckets, meta, ids)
  *   seqs     per-ref encoded normalized sequences (byte-aligned per
@@ -10,10 +10,11 @@
  *            N-position list, with a per-record 3-bit ACGTN fallback
  *            for dense ambiguity (see pack_seq_nt). Protein: 5
  *            bits/residue.
- *   seeds    nseeds x bitpacked entry (key suffix below the bucket
- *            prefix + rid_bits + pos_bits, LSB-first, byte-aligned per
- *            entry), sorted by (key,rid,pos); stop-seeds capped at
- *            256 sampled occurrences per key
+ *   seeds    continuous LSB-first bitstream of nseeds entries (key
+ *            suffix below the bucket prefix + rid_bits + pos_bits) with
+ *            no per-entry padding: entry i starts at bit i*entry_bits.
+ *            Sorted by (key,rid,pos); stop-seeds capped at 256 sampled
+ *            occurrences per key
  *   buckets  (2^bucket_bits + 1) x u64 seed-entry offsets by key prefix
  *   meta     nrefs  x {u64 id_off; u64 seq_off; u32 id_len; u32 seq_len}
  *   ids      concatenated reference ids (not NUL-terminated)
@@ -44,8 +45,8 @@
 #include "kseq.h"
 KSEQ_INIT(gzFile, gzread)
 
-#define DB_MAGIC "PLSHDB04"
-#define DB_VERSION 4u
+#define DB_MAGIC "PLSHDB05"
+#define DB_VERSION 5u
 #define DB_HEADER 128u
 #define DB_BUCKET_BITS 20u
 
@@ -69,7 +70,6 @@ typedef struct {
     uint64_t nrefs, nseeds;
     uint64_t buckets_off, seeds_off, meta_off, ids_off, seqs_off;
     unsigned pack_bits;
-    unsigned entry_bytes;
     unsigned bucket_bits;
     unsigned entry_bits, rid_bits, pos_bits, suffix_bits;
     int key_bits;
@@ -117,7 +117,7 @@ static int nt_code(uint8_t b) {
  * memory (the previous implementation materialized O(nh) hash/key/pos
  * arrays per sequence). Hashes and packed k-mer codes are both kept:
  * selection is by the mixed hash, while the code (nt: canonical 2-bit
- * code; protein: 5-bit-per-residue packing) is what .slshdb v4 stores
+ * code; protein: 5-bit-per-residue packing) is what .slshdb v5 stores
  * when it fits in 32 bits. Semantics are identical to the old rescan:
  * leftmost minimum wins ties (back-pops use strict >), windows with
  * only invalid (UINT64_MAX) hashes emit nothing, and invalid hashes
@@ -224,7 +224,7 @@ int slush_db_is_db_path(const char *path) {
     return n > 7 && strcmp(path + n - 7, ".slshdb") == 0;
 }
 
-/* ---- v4 seed keys, packed sequences, streaming build ------------------
+/* ---- v5 seed keys, packed sequences, streaming build ------------------
  * Seed keys are either an exact packed k-mer code (nt k<=16: canonical
  * 2-bit code; protein k<=6: 5-bit/residue packing) or a 64-bit hash.
  * Persisted entries are bit-packed to the widths actually needed
@@ -304,21 +304,29 @@ static RefMeta get_ref_meta(const Db *db, uint32_t rid) {
     return m;
 }
 
-/* Entry bytes are followed by the bucket table in the mapped file, so a
- * fixed 8-byte read is always in-bounds; bits beyond the entry are
- * masked off by entry_field. This turns the old byte loop into a
- * single load and lets the compiler inline key comparison cheaply. */
-static inline uint64_t load_le(const uint8_t *p, unsigned n) {
-    uint64_t v = slush_rd64(p);
-    return n >= 8 ? v : v & ((1ULL << (8 * n)) - 1);
-}
-
+/* Entries form a continuous LSB-first bitstream (no per-entry
+ * padding): entry i starts at bit i*entry_bits. Load the 128-bit
+ * window covering the entry from its byte offset and shift it down;
+ * words beyond what the entry needs are loaded only when the entry
+ * actually spans them. The window read stays in-bounds because the
+ * bucket table follows the seeds section (loader validates the
+ * section layout against the mapped length). Bits beyond the entry
+ * are masked off by entry_field. */
 static inline void db_entry_words(const Db *db, size_t i, uint64_t *lo,
                                   uint64_t *hi) {
-    const uint8_t *p = db->map + db->seeds_off + i * db->entry_bytes;
-    unsigned eb = db->entry_bytes;
-    *lo = load_le(p, eb < 8 ? eb : 8);
-    *hi = eb > 8 ? load_le(p + 8, eb - 8) : 0;
+    size_t bitpos = i * (size_t)db->entry_bits;
+    const uint8_t *p = db->map + db->seeds_off + (bitpos >> 3);
+    unsigned bitoff = (unsigned)(bitpos & 7);
+    uint64_t w0 = slush_rd64(p);
+    uint64_t w1 = db->entry_bits + bitoff > 64 ? slush_rd64(p + 8) : 0;
+    if (bitoff == 0) {
+        *lo = w0;
+        *hi = w1;
+        return;
+    }
+    uint64_t w2 = db->entry_bits + bitoff > 128 ? slush_rd64(p + 16) : 0;
+    *lo = (w0 >> bitoff) | (w1 << (64 - bitoff));
+    *hi = (w1 >> bitoff) | (w2 << (64 - bitoff));
 }
 
 static inline uint64_t db_seed_key(const Db *db, size_t i, size_t pref) {
@@ -339,17 +347,54 @@ static inline void db_seed_entry(const Db *db, size_t i, size_t pref,
     *key = ((uint64_t)pref << db->suffix_bits) | suffix;
 }
 
-static void put_entry_bits(uint8_t *out, unsigned *off, uint64_t val,
-                           unsigned nbits) {
+/* Streaming writer for the seeds bitstream: appends LSB-first fields
+ * across entry boundaries (no per-entry byte alignment) into a 1 MiB
+ * buffer flushed straight to the output file, so sorted seeds stream
+ * out in bounded memory. `bitbuf` holds <8 pending bits between
+ * calls; `bytes` counts every byte emitted (flushed + buffered). */
+typedef struct {
+    FILE *out;
+    uint8_t *buf;
+    size_t len;
+    uint64_t bitbuf;
+    unsigned bitcnt;
+    uint64_t bytes;
+} SeedBitWriter;
+
+static void seed_writer_flush(SeedBitWriter *w) {
+    if (w->len && fwrite(w->buf, 1, w->len, w->out) != w->len)
+        slush_die("write failed");
+    w->len = 0;
+}
+
+static void seed_writer_put(SeedBitWriter *w, uint64_t val, unsigned nbits) {
     while (nbits > 0) {
-        unsigned bo = *off % 8;
-        unsigned take = nbits < 8 - bo ? nbits : 8 - bo;
+        unsigned space = 8 - w->bitcnt;
+        unsigned take = nbits < space ? nbits : space;
         uint64_t mask = take >= 64 ? UINT64_MAX : ((1ULL << take) - 1);
-        out[*off / 8] |= (uint8_t)((val & mask) << bo);
+        w->bitbuf |= (val & mask) << w->bitcnt;
+        w->bitcnt += take;
         val >>= take;
-        *off += take;
         nbits -= take;
+        if (w->bitcnt == 8) {
+            if (w->len == (1u << 20)) seed_writer_flush(w);
+            w->buf[w->len++] = (uint8_t)w->bitbuf;
+            w->bytes++;
+            w->bitbuf = 0;
+            w->bitcnt = 0;
+        }
     }
+}
+
+static void seed_writer_finish(SeedBitWriter *w) {
+    if (w->bitcnt > 0) {
+        if (w->len == (1u << 20)) seed_writer_flush(w);
+        w->buf[w->len++] = (uint8_t)w->bitbuf;
+        w->bytes++;
+        w->bitbuf = 0;
+        w->bitcnt = 0;
+    }
+    seed_writer_flush(w);
 }
 
 static uint64_t pack_symbol(uint8_t b, SlushAlphabet alpha) {
@@ -595,7 +640,7 @@ static void *db_create_worker_main(void *arg) {
                 r->status = DBREC_SHORT;
                 continue;
             }
-            if (nlen > UINT32_MAX) { /* u32 len/pos fields in v4 */
+            if (nlen > UINT32_MAX) { /* u32 len/pos fields */
                 XFREE(norm);
                 r->status = DBREC_INVALID;
                 continue;
@@ -801,7 +846,7 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     uint64_t *buckets = xcalloc(nbuckets + 1, sizeof(uint64_t));
     /* Final entry widths: bucket prefix bits are implicit in bucket
      * membership, so entries store only the key suffix plus width-fit
-     * rid/pos fields. Byte-aligned per entry (entry_bytes). */
+     * rid/pos fields, packed back-to-back into one bitstream. */
     const unsigned suffix_bits = code_mode
         ? (db_bits < (unsigned)key_bits ? (unsigned)key_bits - db_bits : 0)
         : 64 - db_bits;
@@ -811,13 +856,14 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
         ? (unsigned)(64 - __builtin_clzll((unsigned long long)max_pos)) : 0;
     unsigned entry_bits = suffix_bits + rid_bits + pos_bits;
     if (entry_bits == 0) entry_bits = 1;
-    const unsigned entry_bytes = (entry_bits + 7) / 8;
 
     const uint64_t seqs_off = DB_HEADER;
     const uint64_t seeds_off = seqs_off + seqs_bytes;
     uint64_t final_seeds = 0;
-    uint8_t *outbuf = xmalloc(1 << 20);
-    size_t outlen = 0;
+    SeedBitWriter sw;
+    memset(&sw, 0, sizeof(sw));
+    sw.out = out;
+    sw.buf = xmalloc(1 << 20);
     uint8_t *rawbuf = xmalloc(65536u * 16u);
     for (size_t pi = 0; pi < DB_PARTITIONS; pi++) {
         FILE *pf = parts[pi].f;
@@ -867,23 +913,13 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                         ? i + t
                         : i + (size_t)(((uint64_t)t * run) / DB_STOP_CAP);
                     SortSeed *e = &a[idx];
-                    if (outlen + entry_bytes > (1 << 20)) {
-                        if (fwrite(outbuf, 1, outlen, out) != outlen)
-                            slush_die("write failed");
-                        outlen = 0;
-                    }
-                    uint8_t *slot = outbuf + outlen;
                     {
-                        uint8_t eb[16] = {0};
-                        unsigned eoff = 0;
                         uint64_t suffix = suffix_bits >= 64 ? e->key
                             : e->key & ((1ULL << suffix_bits) - 1);
-                        put_entry_bits(eb, &eoff, suffix, suffix_bits);
-                        put_entry_bits(eb, &eoff, e->rid, rid_bits);
-                        put_entry_bits(eb, &eoff, e->pos, pos_bits);
-                        memcpy(slot, eb, entry_bytes);
+                        seed_writer_put(&sw, suffix, suffix_bits);
+                        seed_writer_put(&sw, e->rid, rid_bits);
+                        seed_writer_put(&sw, e->pos, pos_bits);
                     }
-                    outlen += entry_bytes;
                     buckets[db_seed_prefix(e->key, code_mode, key_bits, db_bits)]++;
                     final_seeds++;
                 }
@@ -894,9 +930,8 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
         fclose(pf);
         parts[pi].f = NULL;
     }
-    if (outlen && fwrite(outbuf, 1, outlen, out) != outlen)
-        slush_die("write failed");
-    XFREE(outbuf);
+    seed_writer_finish(&sw);
+    XFREE(sw.buf);
     XFREE(rawbuf);
     XFREE(parts);
     if (final_seeds != total_seeds)
@@ -904,7 +939,9 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
             DB_STOP_CAP, (unsigned long long)total_seeds,
             (unsigned long long)final_seeds);
 
-    const uint64_t buckets_off = seeds_off + final_seeds * entry_bytes;
+    const uint64_t seeds_bytes = (final_seeds * (uint64_t)entry_bits + 7) / 8;
+    if (sw.bytes != seeds_bytes) slush_die("seed bitstream size mismatch");
+    const uint64_t buckets_off = seeds_off + seeds_bytes;
     {
         uint64_t running = 0;
         for (size_t i = 0; i < nbuckets; i++) {
@@ -949,7 +986,7 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
         slush_wr32(hdr + 24, (uint32_t)p.canonical);
         slush_wr32(hdr + 28, db_bits);
         slush_wr32(hdr + 32, pack_bits);
-        slush_wr32(hdr + 36, entry_bytes);
+        slush_wr32(hdr + 36, 0); /* reserved (was entry_bytes in v4) */
         slush_wr32(hdr + 40, (uint32_t)key_bits);
         slush_wr32(hdr + 44, code_mode ? 1 : 0);
         slush_wr64(hdr + 48, nrefs);
@@ -985,14 +1022,14 @@ static void db_load(Db *db, const char *path) {
     if (db->map == MAP_FAILED) slush_die("cannot mmap %s", path);
     if (db->map_len < DB_HEADER || memcmp(db->map, DB_MAGIC, 8) != 0
         || slush_rd32(db->map + 8) != DB_VERSION)
-        slush_die("%s is not a .slshdb v4 database (re-create it with createdb)", path);
+        slush_die("%s is not a .slshdb v5 database (re-create it with createdb)", path);
     db->p.alphabet = (SlushAlphabet)slush_rd32(db->map + 12);
     db->p.k = (int)slush_rd32(db->map + 16);
     db->p.w = (int)slush_rd32(db->map + 20);
     db->p.canonical = (int)slush_rd32(db->map + 24);
     db->bucket_bits = slush_rd32(db->map + 28);
     db->pack_bits = slush_rd32(db->map + 32);
-    db->entry_bytes = slush_rd32(db->map + 36);
+    /* hdr+36: reserved in v5 (entry_bytes in v4) */
     db->key_bits = (int)slush_rd32(db->map + 40);
     db->code_mode = (int)slush_rd32(db->map + 44);
     db->nrefs = slush_rd64(db->map + 48);
@@ -1018,11 +1055,26 @@ static void db_load(Db *db, const char *path) {
             db->p.alphabet != SLUSH_ALPHA_NUCLEOTIDE)
             slush_die("%s has invalid alphabet", path);
         if (db->entry_bits == 0 || db->entry_bits > 128 ||
-            db->entry_bytes != (db->entry_bits + 7) / 8 ||
+            slush_rd32(db->map + 36) != 0 ||
             db->suffix_bits != expected_suffix ||
             db->entry_bits != db->suffix_bits + db->rid_bits + db->pos_bits ||
             db->pack_bits != expected_pack)
-            slush_die("%s has invalid v4 entry/pack parameters", path);
+            slush_die("%s has invalid v5 entry/pack parameters", path);
+        /* The seed bitstream window reads below assume the sections
+         * after seeds are present in the mapping, in order, with the
+         * bucket table exactly (2^bucket_bits + 1) x u64 wide. */
+        if (db->bucket_bits == 0 || db->bucket_bits > 24 ||
+            db->nseeds > (UINT64_MAX - 7) / db->entry_bits)
+            slush_die("%s has invalid v5 section layout", path);
+        uint64_t seeds_bytes = (db->nseeds * (uint64_t)db->entry_bits + 7) / 8;
+        uint64_t bucket_slots = ((uint64_t)1 << db->bucket_bits) + 1;
+        if (db->seqs_off != DB_HEADER ||
+            db->seeds_off < db->seqs_off ||
+            db->buckets_off != db->seeds_off + seeds_bytes ||
+            db->meta_off != db->buckets_off + bucket_slots * 8 ||
+            db->ids_off != db->meta_off + db->nrefs * 24 ||
+            db->ids_off > db->map_len)
+            slush_die("%s has invalid v5 section layout", path);
     }
 }
 

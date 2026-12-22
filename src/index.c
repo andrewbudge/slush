@@ -60,13 +60,16 @@ static int validate_buckets(const uint8_t *region, size_t slots, uint32_t expect
 
 static void init_postings(SlushPostings *t, const uint8_t *data, size_t count,
                           const uint8_t *buckets, unsigned bucket_bits,
-                          unsigned key_bits, unsigned entry_size) {
+                          unsigned key_bits, unsigned entry_size,
+                          unsigned rid_bits) {
     t->data = data;
     t->count = count;
     t->buckets = buckets;
     t->bucket_bits = bucket_bits;
     t->key_bits = key_bits;
     t->entry_size = entry_size;
+    t->suffix_bits = key_bits - bucket_bits;
+    t->rid_bits = rid_bits;
 }
 
 int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz) {
@@ -137,10 +140,15 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     size_t bucket_bytes = bucket_slots * 4;
 
     uint64_t exact_len64 = rd64(b + 24);
-    (void)rd64(b + 32); /* frag_len: reserved, no fragment tier in v17 */
-    if (exact_len64 > SIZE_MAX || exact_len64 % 12 != 0)
-        return load_fail(idx, err, errsz, "exact_len %llu is not a multiple of 12",
-                         (unsigned long long)exact_len64);
+    (void)rd64(b + 32); /* frag_len: reserved, no fragment tier in v18 */
+    /* Packed entry sizes derive from bucket_bits + ref count (see
+     * index.h); both section lengths must be multiples of them. */
+    unsigned rid_bits = slush_rid_bits_for(idx->n_hits);
+    unsigned band_entry_size = slush_post_entry_size(32, bucket_bits, rid_bits);
+    unsigned exact_entry_size = slush_post_entry_size(64, bucket_bits, rid_bits);
+    if (exact_len64 > SIZE_MAX || exact_len64 % exact_entry_size != 0)
+        return load_fail(idx, err, errsz, "exact_len %llu is not a multiple of %u",
+                         (unsigned long long)exact_len64, exact_entry_size);
     size_t exact_len = (size_t)exact_len64;
 
     if (idx->n_hits > SIZE_MAX / stride)
@@ -156,10 +164,11 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     if (advance(&cur, 8, idx->map_len, &idx->bands_off, idx, err, errsz,
                 "band postings length") != 0) return -1;
     uint64_t bands_len64 = rd64(b + idx->bands_off);
-    if (bands_len64 > SIZE_MAX || bands_len64 % 8 != 0)
+    if (bands_len64 > SIZE_MAX || bands_len64 % band_entry_size != 0)
         return load_fail(idx, err, errsz, "bands_len is invalid");
     size_t bands_len = (size_t)bands_len64;
-    size_t band_count = bands_len / 8, exact_count = exact_len / 12;
+    size_t band_count = bands_len / band_entry_size,
+           exact_count = exact_len / exact_entry_size;
     if (band_count > UINT32_MAX || exact_count > UINT32_MAX)
         return load_fail(idx, err, errsz, "posting count exceeds u32");
     if (advance(&cur, bands_len, idx->map_len, &start, idx, err, errsz, "band postings") != 0) return -1;
@@ -193,9 +202,11 @@ int slush_index_load(SlushIndex *idx, const char *path, char *err, size_t errsz)
     }
 
     init_postings(&idx->bands, b + idx->bands_off + 8, band_count,
-                  b + idx->band_buckets_off, bucket_bits, 32, 8);
+                  b + idx->band_buckets_off, bucket_bits, 32, band_entry_size,
+                  rid_bits);
     init_postings(&idx->exact, b + idx->exact_off, exact_count,
-                  b + idx->exact_buckets_off, bucket_bits, 64, 12);
+                  b + idx->exact_buckets_off, bucket_bits, 64, exact_entry_size,
+                  rid_bits);
     return 0;
 }
 
@@ -210,8 +221,8 @@ void slush_index_close(SlushIndex *idx) {
     }
 }
 
-/* slush_index_sketch / slush_prange / slush_pkey_at / slush_ekey_at /
- * slush_ref_at are defined inline in index.h. */
+/* slush_index_sketch / slush_prange / slush_post_suffix /
+ * slush_post_rid are defined inline in index.h. */
 
 int slush_index_ref_len(const SlushIndex *idx, uint32_t rid, uint32_t *out) {
     const uint8_t *s = slush_index_sketch(idx, rid);

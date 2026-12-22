@@ -1,7 +1,7 @@
 index:	tests/fixtures/small.slsh
-format:	v17
+format:	v18
 refs:	3
-file_size:	35244
+file_size:	34269
 kmer:	4
 alphabet:	protein
 canonical:	false

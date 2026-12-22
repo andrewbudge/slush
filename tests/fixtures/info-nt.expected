@@ -1,7 +1,7 @@
 index:	tests/fixtures/nt.slsh
-format:	v17
+format:	v18
 refs:	2
-file_size:	34444
+file_size:	33794
 kmer:	8
 alphabet:	nucleotide
 canonical:	true
