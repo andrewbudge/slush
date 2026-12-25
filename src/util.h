@@ -25,7 +25,8 @@ void *slush_ensure_cap(void **p, size_t *cap, size_t need, size_t elem);
 void slush_die(const char *fmt, ...) __attribute__((noreturn));
 void slush_warn(const char *fmt, ...);
 
-/* SPAdes-style log: [INFO] HH:MM:SS message (source.c:line) */
+/* SPAdes-style log: [INFO] HH:MM:SS message (source.c:line), with
+ * HH:MM:SS the wall-clock time at emission (not program start). */
 void slush_log(const char *file, int line, const char *fmt, ...);
 #define LOG(...) slush_log(__FILE__, __LINE__, __VA_ARGS__)
 

@@ -855,6 +855,7 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     sw.out = out;
     sw.buf = xmalloc(1 << 20);
     uint8_t *rawbuf = xmalloc(65536u * 16u);
+    LOG("createdb: sorting %llu seeds and writing database", (unsigned long long)total_seeds);
     for (size_t pi = 0; pi < DB_PARTITIONS; pi++) {
         FILE *pf = parts[pi].f;
         if (fseek(pf, 0, SEEK_END) != 0) slush_die("seed spool seek failed");

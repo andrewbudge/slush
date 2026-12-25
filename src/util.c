@@ -12,20 +12,17 @@ static void oom(void) {
     exit(2);
 }
 
-/* Wall-clock timestamp of program start, captured once. */
-static char g_start_time[16]; /* "HH:MM:SS\0" */
-static int g_time_init;
-
-static const char *start_time_str(void) {
-    if (!g_time_init) {
-        time_t t = time(NULL);
-        struct tm tm_buf;
-        localtime_r(&t, &tm_buf);
-        snprintf(g_start_time, sizeof(g_start_time), "%02d:%02d:%02d",
-                 tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
-        g_time_init = 1;
-    }
-    return g_start_time;
+/* Current wall-clock time ("HH:MM:SS") at the moment of the log
+ * call, so each line is stamped when it is emitted rather than with
+ * the program start time (which made long phases look instant). */
+static const char *now_time_str(void) {
+    static __thread char buf[16]; /* "HH:MM:SS\0" */
+    time_t t = time(NULL);
+    struct tm tm_buf;
+    localtime_r(&t, &tm_buf);
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
+             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    return buf;
 }
 
 void *xmalloc(size_t n) {
@@ -86,7 +83,7 @@ void slush_log(const char *file, int line, const char *fmt, ...) {
     const char *bn = strrchr(file, '/');
     bn = bn ? bn + 1 : file;
 
-    fprintf(stderr, "[INFO] %s ", start_time_str());
+    fprintf(stderr, "[INFO] %s ", now_time_str());
     va_list ap;
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -131,7 +128,7 @@ void slush_status(uint64_t done, uint64_t hits) {
     double rate = elapsed_s > 0 ? (double)done / elapsed_s : 0;
 
     fprintf(stderr, "\r[INFO] %s %s=%llu %s=%llu %.0f %s/s (%.1fs)",
-            start_time_str(), g_status_done_label,
+            now_time_str(), g_status_done_label,
             (unsigned long long)done, g_status_hits_label, (unsigned long long)hits,
             rate, g_status_rate_label, elapsed_s);
     fflush(stderr);
@@ -144,7 +141,7 @@ void slush_status_done(uint64_t done, uint64_t hits) {
 
     /* Overwrite the in-place line with final newline */
     fprintf(stderr, "\r[INFO] %s processed %llu %s, %llu %s (%.1fs)\n",
-            start_time_str(), (unsigned long long)done, g_status_done_label,
+            now_time_str(), (unsigned long long)done, g_status_done_label,
             (unsigned long long)hits, g_status_hits_label, elapsed_s);
 }
 
