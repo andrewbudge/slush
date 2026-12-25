@@ -29,6 +29,17 @@ size_t slush_tier_bands(const SlushSketchParams *p);
 uint8_t *slush_normalize(const uint8_t *seq, size_t len, const SlushSketchParams *p,
                          size_t *out_len, size_t *err_pos);
 
+/* Uracil reads as thymine everywhere nucleotide bytes are compared. */
+static inline uint8_t slush_nt_norm(uint8_t b) {
+    return b == 'U' ? 'T' : b;
+}
+
+/* Effective minimum query/ref length: at least max(k, 6). */
+static inline size_t slush_effective_min_len(size_t min_len, int k) {
+    size_t floor_len = k > 6 ? (size_t)k : 6;
+    return min_len > floor_len ? min_len : floor_len;
+}
+
 void slush_revcomp(const uint8_t *seq, size_t len, uint8_t *out);
 uint64_t slush_exact_key(const uint8_t *norm, size_t len, const SlushSketchParams *p);
 

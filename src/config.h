@@ -52,4 +52,7 @@ typedef struct {
 
 void slush_config_defaults(SlushConfig *cfg);
 
+/* "protein" or "nucleotide" (any non-protein value reads as nucleotide). */
+const char *slush_alphabet_name(SlushAlphabet alpha);
+
 #endif /* SLUSH_CONFIG_H */

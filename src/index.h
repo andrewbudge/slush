@@ -54,11 +54,7 @@ void slush_index_close(SlushIndex *idx);
 /* Width derivation shared by the writer (build.c) and loader
  * (index.c) so both sides agree on entry sizes from the header's
  * bucket_bits and ref count alone. */
-static inline unsigned slush_rid_bits_for(uint64_t n_hits) {
-    return n_hits > 1
-        ? (unsigned)(64 - __builtin_clzll((unsigned long long)(n_hits - 1)))
-        : 0;
-}
+/* slush_rid_bits_for (bits to hold the largest ref id) lives in util.h. */
 static inline unsigned slush_post_entry_bits(unsigned key_bits,
                                              unsigned bucket_bits,
                                              unsigned rid_bits) {
@@ -78,21 +74,14 @@ static inline unsigned slush_post_entry_size(unsigned key_bits,
  * suffixes (slush_post_suffix_mask(query_key)) instead of full keys.
  * Loads read a full u64 (plus a second word past 8-byte entries): the
  * following section (next entry or the bucket table) keeps those
- * reads in-bounds, and entry_field masks off any surplus bits. */
+ * reads in-bounds, and slush_bit_field masks off any surplus bits. */
 static inline const uint8_t *slush_index_sketch(const SlushIndex *idx, uint32_t rid) {
     if ((uint64_t)rid >= idx->n_hits) return NULL;
     return idx->map + idx->hot_off + (size_t)rid * idx->stride;
 }
 int slush_index_ref_len(const SlushIndex *idx, uint32_t rid, uint32_t *out);
 
-static inline uint64_t slush_post_field(uint64_t lo, uint64_t hi, unsigned off,
-                                        unsigned nbits) {
-    if (nbits == 0) return 0;
-    uint64_t mask = nbits >= 64 ? UINT64_MAX : ((1ULL << nbits) - 1);
-    if (off >= 64) return (hi >> (off - 64)) & mask;
-    if (off + nbits <= 64) return (lo >> off) & mask;
-    return ((lo >> off) | (hi << (64 - off))) & mask;
-}
+/* slush_post_field moved to util.h as slush_bit_field. */
 static inline void slush_post_words(const SlushPostings *t, size_t i,
                                     uint64_t *lo, uint64_t *hi) {
     const uint8_t *p = t->data + i * t->entry_size;
@@ -100,7 +89,7 @@ static inline void slush_post_words(const SlushPostings *t, size_t i,
     *hi = t->entry_size > 8 ? slush_rd64(p + 8) : 0;
 }
 static inline uint64_t slush_post_suffix_mask(const SlushPostings *t) {
-    return t->suffix_bits >= 64 ? UINT64_MAX : ((1ULL << t->suffix_bits) - 1);
+    return slush_mask64(t->suffix_bits);
 }
 static inline uint64_t slush_post_suffix(const SlushPostings *t, size_t i) {
     uint64_t lo, hi;
@@ -111,7 +100,7 @@ static inline uint64_t slush_post_suffix(const SlushPostings *t, size_t i) {
 static inline uint32_t slush_post_rid(const SlushPostings *t, size_t i) {
     uint64_t lo, hi;
     slush_post_words(t, i, &lo, &hi);
-    return (uint32_t)slush_post_field(lo, hi, t->suffix_bits, t->rid_bits);
+    return (uint32_t)slush_bit_field(lo, hi, t->suffix_bits, t->rid_bits);
 }
 static inline uint32_t slush_bucket_at(const SlushPostings *t, size_t slot) {
     return slush_rd32(t->buckets + slot * 4);

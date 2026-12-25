@@ -175,13 +175,7 @@ static uint64_t raw_exact_key(const uint8_t *norm, size_t len) {
 /* Per-thread grow-only scratch: sketching runs on every query from many
  * workers; heap traffic per call dominated profiles (heaptrack: ~9
  * allocations/query). Buffers are retained across calls, never freed. */
-static uint64_t *tls_grow_words(uint64_t **p, size_t *cap, size_t n) {
-    if (n > *cap) {
-        *p = xrealloc(*p, n * sizeof(uint64_t));
-        *cap = n;
-    }
-    return *p;
-}
+/* Retained-buffer growth is slush_ensure_cap (util.h). */
 
 static __thread uint8_t *tls_rc;
 static __thread size_t tls_rc_cap;
@@ -189,10 +183,7 @@ static __thread size_t tls_rc_cap;
 uint64_t slush_exact_key(const uint8_t *norm, size_t len, const SlushSketchParams *p) {
     uint64_t key = raw_exact_key(norm, len);
     if (p->canonical) {
-        if (len > tls_rc_cap) {
-            tls_rc = xrealloc(tls_rc, len ? len : 1);
-            tls_rc_cap = len;
-        }
+        tls_rc = slush_ensure_cap((void **)&tls_rc, &tls_rc_cap, len ? len : 1, 1);
         slush_revcomp(norm, len, tls_rc);
         uint64_t rkey = raw_exact_key(tls_rc, len);
         return key < rkey ? key : rkey;
@@ -226,7 +217,8 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     const size_t bins = (size_t)p->bins;
     const unsigned k = (unsigned)p->k;
     const unsigned shift = 64u - (unsigned)__builtin_ctz((unsigned)bins);
-    uint64_t *mins = tls_grow_words(&tls_mins, &tls_mins_cap, bins);
+    uint64_t *mins = slush_ensure_cap((void **)&tls_mins, &tls_mins_cap, bins,
+                                      sizeof(uint64_t));
     for (size_t i = 0; i < bins; i++) mins[i] = UINT64_MAX;
 
     if (len >= k) {
@@ -262,7 +254,8 @@ void slush_sketch(const uint8_t *norm, size_t len, const SlushSketchParams *p,
     }
 
     /* Probe-copy empty bins from the pre-fill snapshot, exactly as Rust. */
-    uint64_t *snapshot = tls_grow_words(&tls_snap, &tls_snap_cap, bins);
+    uint64_t *snapshot = slush_ensure_cap((void **)&tls_snap, &tls_snap_cap, bins,
+                                          sizeof(uint64_t));
     memcpy(snapshot, mins, bins * sizeof(uint64_t));
     for (size_t i = 0; i < bins; i++) {
         if (snapshot[i] != UINT64_MAX) continue;

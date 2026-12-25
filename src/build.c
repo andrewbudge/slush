@@ -46,7 +46,7 @@ static void put_packed_bits(uint8_t *out, unsigned *off, uint64_t val,
     while (nbits > 0) {
         unsigned bo = *off % 8;
         unsigned take = nbits < 8 - bo ? nbits : 8 - bo;
-        uint64_t mask = take >= 64 ? UINT64_MAX : ((1ULL << take) - 1);
+        uint64_t mask = slush_mask64(take);
         out[*off / 8] |= (uint8_t)((val & mask) << bo);
         val >>= take;
         *off += take;
@@ -218,7 +218,7 @@ static void write_buckets(FILE *f, const void *p, size_t n, size_t elem,
                           unsigned bits, unsigned key_bits) {
     size_t slots = ((size_t)1 << bits) + 1;
     uint32_t *buckets = xcalloc(slots, sizeof(uint32_t));
-    const uint64_t kmask = key_bits >= 64 ? UINT64_MAX : ((1ULL << key_bits) - 1);
+    const uint64_t kmask = slush_mask64(key_bits);
     size_t idx = 0;
     for (size_t slot = 0; slot + 1 < slots; slot++) {
         while (idx < n &&
@@ -253,7 +253,7 @@ static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
                 "  \"components\": {\"index\": \"%s\", \"seqpt\": %s, \"seqs\": %s}\n}\n",
                 version, (unsigned long long)n, params->sketch.k, params->sketch.bins,
                 params->bucket_bits,
-                params->sketch.alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide",
+                slush_alphabet_name(params->sketch.alphabet),
                 params->sketch.canonical ? "true" : "false", esc,
                 "false", "false");
         fclose(f);
@@ -313,8 +313,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     }
     /* nworkers >= 1 is guaranteed by slush_resolve_threads. */
 
-    size_t floorlen = params.sketch.k > 6 ? (size_t)params.sketch.k : 6;
-    size_t minlen = cfg->min_len > floorlen ? cfg->min_len : floorlen;
+    size_t minlen = slush_effective_min_len(cfg->min_len, params.sketch.k);
 
     gzFile fp = gzopen(cfg->input, "rb");
     if (fp == NULL) slush_die("cannot open %s", cfg->input);
@@ -352,7 +351,6 @@ int slush_cmd_index(const SlushConfig *cfg) {
 
         size_t shards = desired_shards;
         if (shards > nb) shards = nb;
-        if (shards == 0) shards = 1;
         ctx.n = nb;
         ctx.chunk_records = (nb + shards - 1) / shards;
         ctx.nchunks = (nb + ctx.chunk_records - 1) / ctx.chunk_records;
@@ -471,7 +469,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     put64(f, (uint64_t)nb * band_entry_size);
     {
         PostWriter w = {f, xmalloc(1 << 20), 0};
-        const uint64_t smask = (1ULL << band_suffix_bits) - 1;
+        const uint64_t smask = slush_mask64(band_suffix_bits);
         for (size_t i = 0; i < nb; i++) {
             uint8_t eb[16];
             pack_posting(eb, band[i].key & smask, band_suffix_bits,
@@ -485,7 +483,7 @@ int slush_cmd_index(const SlushConfig *cfg) {
     XFREE(band);
     {
         PostWriter w = {f, xmalloc(1 << 20), 0};
-        const uint64_t smask = (1ULL << exact_suffix_bits) - 1;
+        const uint64_t smask = slush_mask64(exact_suffix_bits);
         for (size_t i = 0; i < n; i++) {
             uint8_t eb[16];
             pack_posting(eb, exact[i].key & smask, exact_suffix_bits,

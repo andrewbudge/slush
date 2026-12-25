@@ -1,5 +1,9 @@
 #include "config.h"
 
+const char *slush_alphabet_name(SlushAlphabet alpha) {
+    return alpha == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide";
+}
+
 void slush_config_defaults(SlushConfig *cfg) {
     *cfg = (SlushConfig){
         .cmd = SLUSH_CMD_NONE,

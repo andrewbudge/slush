@@ -15,6 +15,12 @@ void *xcalloc(size_t n, size_t size);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 
+/* Grow-only retained-buffer helper: reallocates *p to hold at least
+ * `need` elements of `elem` bytes when *cap is smaller, and returns
+ * the (possibly new) buffer. Shared by the per-thread scratch buffers
+ * in sketch.c/align.c/db.c. */
+void *slush_ensure_cap(void **p, size_t *cap, size_t need, size_t elem);
+
 /* Error reporting. slush_die exits with status 2; no cleanup is attempted. */
 void slush_die(const char *fmt, ...) __attribute__((noreturn));
 void slush_warn(const char *fmt, ...);
@@ -65,6 +71,27 @@ static inline void slush_wr32(uint8_t *p, uint32_t v) {
 static inline void slush_wr64(uint8_t *p, uint64_t v) {
     slush_wr32(p, (uint32_t)v);
     slush_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* Low-nbits mask, and extraction of an nbits-wide LSB-first field at
+ * bit offset `off` from a 128-bit little-endian window (lo, hi). */
+static inline uint64_t slush_mask64(unsigned nbits) {
+    return nbits >= 64 ? UINT64_MAX : ((1ULL << nbits) - 1);
+}
+static inline uint64_t slush_bit_field(uint64_t lo, uint64_t hi, unsigned off,
+                                       unsigned nbits) {
+    if (nbits == 0) return 0;
+    uint64_t mask = slush_mask64(nbits);
+    if (off >= 64) return (hi >> (off - 64)) & mask;
+    if (off + nbits <= 64) return (lo >> off) & mask;
+    return ((lo >> off) | (hi << (64 - off))) & mask;
+}
+
+/* Bits needed to hold ids 0..n-1 (0 when n <= 1). */
+static inline unsigned slush_rid_bits_for(uint64_t n) {
+    return n > 1
+        ? (unsigned)(64 - __builtin_clzll((unsigned long long)(n - 1)))
+        : 0;
 }
 
 /* splitmix64 finalizer; the frozen sketch/db hash constant. */

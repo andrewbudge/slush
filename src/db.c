@@ -48,7 +48,6 @@ KSEQ_INIT(gzFile, gzread)
 #define DB_MAGIC "PLSHDB05"
 #define DB_VERSION 5u
 #define DB_HEADER 128u
-#define DB_BUCKET_BITS 20u
 
 typedef struct {
     SlushAlphabet alphabet;
@@ -97,7 +96,6 @@ static void resolve_db_params(const SlushConfig *cfg, DbParams *p) {
     if (cfg->alphabet == SLUSH_ALPHA_NUCLEOTIDE) p->alphabet = SLUSH_ALPHA_NUCLEOTIDE;
     if (cfg->canonical) p->canonical = 1;
     if (p->k < 2 || p->k > 31 || p->w < 1) slush_die("invalid seed parameters");
-    if (p->alphabet == SLUSH_ALPHA_NUCLEOTIDE && p->k > 31) slush_die("k too large");
 }
 
 static int nt_code(uint8_t b) {
@@ -160,7 +158,7 @@ static size_t minimizer_emits(const uint8_t *seq, size_t len, const DbParams *p,
     const int is_nt = p->alphabet == SLUSH_ALPHA_NUCLEOTIDE;
     uint64_t mask = 0, fwd = 0, rc = 0;
     size_t run = 0, scan_i = 0;
-    if (is_nt) mask = p->k >= 32 ? UINT64_MAX : ((1ULL << (2 * p->k)) - 1);
+    if (is_nt) mask = slush_mask64((unsigned)(2 * p->k));
     size_t next_add = 0;
     for (size_t ws = 0; ws < nh; ws++) {
         size_t end = ws + w < nh ? ws + w : nh;
@@ -283,14 +281,7 @@ static size_t db_seed_prefix(uint64_t key, int code_mode, int key_bits,
     return (size_t)(key >> (64 - bucket_bits));
 }
 
-static uint64_t entry_field(uint64_t lo, uint64_t hi, unsigned off,
-                            unsigned nbits) {
-    if (nbits == 0) return 0;
-    uint64_t mask = nbits >= 64 ? UINT64_MAX : ((1ULL << nbits) - 1);
-    if (off >= 64) return (hi >> (off - 64)) & mask;
-    if (off + nbits <= 64) return (lo >> off) & mask;
-    return ((lo >> off) | (hi << (64 - off))) & mask;
-}
+/* Bit-field extraction is slush_bit_field (util.h). */
 
 /* Entry i lives in bucket pref: the key's top bucket_bits are implicit
  * in pref, so the stored entry carries only the suffix below them. */
@@ -311,7 +302,7 @@ static RefMeta get_ref_meta(const Db *db, uint32_t rid) {
  * actually spans them. The window read stays in-bounds because the
  * bucket table follows the seeds section (loader validates the
  * section layout against the mapped length). Bits beyond the entry
- * are masked off by entry_field. */
+ * are masked off by slush_bit_field. */
 static inline void db_entry_words(const Db *db, size_t i, uint64_t *lo,
                                   uint64_t *hi) {
     size_t bitpos = i * (size_t)db->entry_bits;
@@ -332,7 +323,7 @@ static inline void db_entry_words(const Db *db, size_t i, uint64_t *lo,
 static inline uint64_t db_seed_key(const Db *db, size_t i, size_t pref) {
     uint64_t lo, hi;
     db_entry_words(db, i, &lo, &hi);
-    uint64_t suffix = entry_field(lo, hi, 0, db->suffix_bits);
+    uint64_t suffix = slush_bit_field(lo, hi, 0, db->suffix_bits);
     return ((uint64_t)pref << db->suffix_bits) | suffix;
 }
 
@@ -340,9 +331,9 @@ static inline void db_seed_entry(const Db *db, size_t i, size_t pref,
                                  uint64_t *key, uint32_t *rid, uint32_t *pos) {
     uint64_t lo, hi;
     db_entry_words(db, i, &lo, &hi);
-    uint64_t suffix = entry_field(lo, hi, 0, db->suffix_bits);
-    *rid = (uint32_t)entry_field(lo, hi, db->suffix_bits, db->rid_bits);
-    *pos = (uint32_t)entry_field(lo, hi, db->suffix_bits + db->rid_bits,
+    uint64_t suffix = slush_bit_field(lo, hi, 0, db->suffix_bits);
+    *rid = (uint32_t)slush_bit_field(lo, hi, db->suffix_bits, db->rid_bits);
+    *pos = (uint32_t)slush_bit_field(lo, hi, db->suffix_bits + db->rid_bits,
                                  db->pos_bits);
     *key = ((uint64_t)pref << db->suffix_bits) | suffix;
 }
@@ -371,7 +362,7 @@ static void seed_writer_put(SeedBitWriter *w, uint64_t val, unsigned nbits) {
     while (nbits > 0) {
         unsigned space = 8 - w->bitcnt;
         unsigned take = nbits < space ? nbits : space;
-        uint64_t mask = take >= 64 ? UINT64_MAX : ((1ULL << take) - 1);
+        uint64_t mask = slush_mask64(take);
         w->bitbuf |= (val & mask) << w->bitcnt;
         w->bitcnt += take;
         val >>= take;
@@ -416,7 +407,7 @@ static size_t pack_fixed(const uint8_t *norm, size_t len, SlushAlphabet alpha,
     uint64_t buf = 0;
     int filled = 0;
     size_t o = 0;
-    const uint64_t smask = (1ULL << bits) - 1;
+    const uint64_t smask = slush_mask64(bits);
     for (size_t i = 0; i < len; i++) {
         /* Mask to the field width: nt 2-bit packing maps ambiguous
          * symbols (4) to 0, matching the exception-list encoding. */
@@ -437,7 +428,7 @@ static void unpack_fixed(const uint8_t *packed, size_t len, SlushAlphabet alpha,
     uint64_t buf = 0;
     int avail = 0;
     size_t pi = 0;
-    uint64_t mask = (1ULL << bits) - 1;
+    uint64_t mask = slush_mask64(bits);
     for (size_t i = 0; i < len; i++) {
         while (avail < (int)bits) {
             buf |= (uint64_t)packed[pi++] << avail;
@@ -737,7 +728,6 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
         size_t target_chunks = nworkers * 4;
         if (target_chunks == 0) target_chunks = 1;
         ctx.chunk_records = (nb + target_chunks - 1) / target_chunks;
-        if (ctx.chunk_records == 0) ctx.chunk_records = 1;
         ctx.nchunks = (nb + ctx.chunk_records - 1) / ctx.chunk_records;
         atomic_store_explicit(&ctx.next_chunk, 0, memory_order_relaxed);
         size_t nt = nworkers;
@@ -850,10 +840,10 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
     const unsigned suffix_bits = code_mode
         ? (db_bits < (unsigned)key_bits ? (unsigned)key_bits - db_bits : 0)
         : 64 - db_bits;
-    const unsigned rid_bits = nrefs > 1
-        ? (unsigned)(64 - __builtin_clzll((unsigned long long)(nrefs - 1))) : 0;
-    const unsigned pos_bits = max_pos
-        ? (unsigned)(64 - __builtin_clzll((unsigned long long)max_pos)) : 0;
+    /* Bits-to-hold-max-id, shared with the .slsh writer (util.h);
+     * pos_bits holds max_pos itself, hence max_pos + 1 ids. */
+    const unsigned rid_bits = slush_rid_bits_for(nrefs);
+    const unsigned pos_bits = slush_rid_bits_for(max_pos + 1);
     unsigned entry_bits = suffix_bits + rid_bits + pos_bits;
     if (entry_bits == 0) entry_bits = 1;
 
@@ -914,8 +904,7 @@ int slush_cmd_createdb(const SlushConfig *cfg) {
                         : i + (size_t)(((uint64_t)t * run) / DB_STOP_CAP);
                     SortSeed *e = &a[idx];
                     {
-                        uint64_t suffix = suffix_bits >= 64 ? e->key
-                            : e->key & ((1ULL << suffix_bits) - 1);
+                        uint64_t suffix = e->key & slush_mask64(suffix_bits);
                         seed_writer_put(&sw, suffix, suffix_bits);
                         seed_writer_put(&sw, e->rid, rid_bits);
                         seed_writer_put(&sw, e->pos, pos_bits);
@@ -1427,10 +1416,8 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
         }
         RefMeta m = get_ref_meta(db, rid);
         if (!w->rvalid || w->rrid != rid) {
-            if ((size_t)m.seq_len > w->rbuf_cap) {
-                w->rbuf = xrealloc(w->rbuf, m.seq_len ? m.seq_len : 1);
-                w->rbuf_cap = m.seq_len;
-            }
+            w->rbuf = slush_ensure_cap((void **)&w->rbuf, &w->rbuf_cap,
+                                       m.seq_len ? (size_t)m.seq_len : 1, 1);
             unpack_seq(db->map + db->seqs_off + m.seq_off, m.seq_len,
                        db->p.alphabet, db->pack_bits, w->rbuf);
             w->rrid = rid;
@@ -1457,10 +1444,7 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
             if (qe0 > qs0 && te0 > ts0) {
                 size_t qlen_s = qe0 - qs0;
                 if (w->groups[g].anti) {
-                    if (qlen_s > w->rc_cap) {
-                        w->rcbuf = xrealloc(w->rcbuf, qlen_s);
-                        w->rc_cap = qlen_s;
-                    }
+                    w->rcbuf = slush_ensure_cap((void **)&w->rcbuf, &w->rc_cap, qlen_s, 1);
                     slush_revcomp(norm + qs0, qlen_s, w->rcbuf);
                     size_t tlen_s = te0 - ts0;
                     /* Banded anti-diagonal alignment: in rc-query vs
@@ -1553,10 +1537,7 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
             size_t at = w->groups[g].a_t - ts;
             if (w->groups[g].anti) {
                 size_t L = qe - qs;
-                if (L > w->rc_cap) {
-                    w->rcbuf = xrealloc(w->rcbuf, L);
-                    w->rc_cap = L;
-                }
+                w->rcbuf = slush_ensure_cap((void **)&w->rcbuf, &w->rc_cap, L, 1);
                 slush_revcomp(norm + qs, L, w->rcbuf);
                 size_t aq_rc = L - aq - (size_t)db->p.k;
                 if (slush_align_anchor_extend(w->rcbuf, L, rseq + ts, te - ts,

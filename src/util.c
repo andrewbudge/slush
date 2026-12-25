@@ -53,6 +53,14 @@ char *xstrdup(const char *s) {
     return p;
 }
 
+void *slush_ensure_cap(void **p, size_t *cap, size_t need, size_t elem) {
+    if (need > *cap) {
+        *p = xrealloc(*p, need * elem);
+        *cap = need;
+    }
+    return *p;
+}
+
 static void vreport(const char *prefix, const char *fmt, va_list ap) {
     fputs(prefix, stderr);
     vfprintf(stderr, fmt, ap);
@@ -241,30 +249,30 @@ uint8_t *slush_put_varint(uint8_t *p, uint64_t v) {
     return p;
 }
 
-const uint8_t *slush_get_varint(const uint8_t *p, uint64_t *out) {
+/* Shared varint core; lim == NULL selects the legacy unbounded form
+ * (assumes a well-formed varint is present, truncating after the
+ * 10th byte on malformed input, as before). */
+static const uint8_t *get_varint_core(const uint8_t *p, const uint8_t *lim,
+                                      uint64_t *out) {
     uint64_t v = 0;
     unsigned shift = 0;
-    for (;;) {
-        uint8_t b = *p++;
-        v |= (uint64_t)(b & 0x7F) << shift;
-        if (!(b & 0x80) || shift >= 63) break;
-        shift += 7;
-    }
-    *out = v;
-    return p;
-}
-
-const uint8_t *slush_get_varint_bounded(const uint8_t *p, const uint8_t *lim, uint64_t *out) {
-    uint64_t v = 0;
-    unsigned shift = 0;
-    while (p < lim) {
+    while (lim == NULL || p < lim) {
         uint8_t b = *p++;
         if (shift < 64) v |= (uint64_t)(b & 0x7F) << shift;
-        if ((b & 0x80) == 0) { *out = v; return p; }
+        if (!(b & 0x80)) { *out = v; return p; }
         shift += 7;
         if (shift >= 70) break;
     }
+    if (lim == NULL) { *out = v; return p; }
     return NULL;
+}
+
+const uint8_t *slush_get_varint(const uint8_t *p, uint64_t *out) {
+    return get_varint_core(p, NULL, out);
+}
+
+const uint8_t *slush_get_varint_bounded(const uint8_t *p, const uint8_t *lim, uint64_t *out) {
+    return get_varint_core(p, lim, out);
 }
 
 unsigned slush_varint_bytes(uint64_t v) {

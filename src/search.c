@@ -174,8 +174,7 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
                       const char *qid, uint64_t *cand_sum, uint64_t *hit_sum) {
     const SlushSketchParams *sp = &idx->params.sketch;
     int bins = sp->bins;
-    uint32_t min_len_floor = 6u > (uint32_t)sp->k ? 6u : (uint32_t)sp->k;
-    uint32_t min_len = cfg->min_len > min_len_floor ? cfg->min_len : min_len_floor;
+    size_t min_len = slush_effective_min_len(cfg->min_len, sp->k);
     if (qlen < min_len) {
         emit(out, "U", qid, NULL, NULL, 0, 0, qlen, 0);
         return;
@@ -300,7 +299,7 @@ int slush_cmd_compare(const SlushConfig *cfg) {
     const SlushSketchParams *sp = &idx.params.sketch;
     LOG("index params: kmer=%d bucket_bits=%u bins=%d bands=%zux4 alphabet=%s canonical=%s",
         sp->k, idx.params.bucket_bits, sp->bins, slush_tier_bands(sp),
-        sp->alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide",
+        slush_alphabet_name(sp->alphabet),
         sp->canonical ? "true" : "false");
 
     gzFile fp = gzopen(cfg->input, "rb");

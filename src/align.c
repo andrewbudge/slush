@@ -90,8 +90,7 @@ static void finish_aln(SlushAlignment *out, int score, size_t matches,
 
 static int pair_score(uint8_t a, uint8_t b, SlushAlphabet alpha) {
     if (alpha == SLUSH_ALPHA_NUCLEOTIDE) {
-        uint8_t na = a == 'U' ? 'T' : a, nb = b == 'U' ? 'T' : b;
-        return na == nb ? 2 : -3;
+        return slush_nt_norm(a) == slush_nt_norm(b) ? 2 : -3;
     }
     int i = aa_index(a), j = aa_index(b);
     if (i >= 0 && j >= 0) return BLOSUM62[i][j];
@@ -168,19 +167,13 @@ static int encode_ksw(const uint8_t *seq, size_t len, SlushAlphabet alpha,
 static __thread uint8_t *tls_qe, *tls_te, *tls_rq, *tls_rt;
 static __thread size_t tls_qe_cap, tls_te_cap, tls_rq_cap, tls_rt_cap;
 
-static inline uint8_t *tls_buf(uint8_t **buf, size_t *cap, size_t need) {
-    if (need > *cap) {
-        *buf = xrealloc(*buf, need);
-        *cap = need;
-    }
-    return *buf;
-}
+/* Retained-buffer growth is slush_ensure_cap (util.h), elem size 1. */
 
 static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                           SlushAlphabet alpha, int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || n > INT32_MAX || m > INT32_MAX) return 0;
-    uint8_t *qe = tls_buf(&tls_qe, &tls_qe_cap, n);
-    uint8_t *te = tls_buf(&tls_te, &tls_te_cap, m);
+    uint8_t *qe = slush_ensure_cap((void **)&tls_qe, &tls_qe_cap, n, 1);
+    uint8_t *te = slush_ensure_cap((void **)&tls_te, &tls_te_cap, m, 1);
     int nsym;
     const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     /* ACGT fast path (U counts as T, matching pair_score); any
@@ -260,8 +253,8 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
                               int band, SlushAlignment *out) {
     if (n == 0 || m == 0 || alen == 0 || aq + alen > n || at + alen > m) return 0;
     if (n > INT32_MAX || m > INT32_MAX) return 0;
-    uint8_t *qe = tls_buf(&tls_qe, &tls_qe_cap, n);
-    uint8_t *te = tls_buf(&tls_te, &tls_te_cap, m);
+    uint8_t *qe = slush_ensure_cap((void **)&tls_qe, &tls_qe_cap, n, 1);
+    uint8_t *te = slush_ensure_cap((void **)&tls_te, &tls_te_cap, m, 1);
     int nsym;
     const int8_t *mat = ksw_matrix_for(alpha, &nsym);
     int flag = KSW_EZ_GENERIC_SC | KSW_EZ_EXTZ_ONLY;
@@ -310,8 +303,8 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
     {
         size_t lq = aq, lt = at;
         if (lq > 0 && lt > 0) {
-            uint8_t *qrev = tls_buf(&tls_rq, &tls_rq_cap, lq);
-            uint8_t *trev = tls_buf(&tls_rt, &tls_rt_cap, lt);
+            uint8_t *qrev = slush_ensure_cap((void **)&tls_rq, &tls_rq_cap, lq, 1);
+            uint8_t *trev = slush_ensure_cap((void **)&tls_rt, &tls_rt_cap, lt, 1);
             for (size_t i = 0; i < lq; i++) qrev[i] = qe[aq - 1 - i];
             for (size_t i = 0; i < lt; i++) trev[i] = te[at - 1 - i];
             ksw_extz_t ez;
@@ -351,10 +344,7 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
 #define NEG_INF (-1000000000)
 
 static int bases_match(uint8_t a, uint8_t b, SlushAlphabet alpha) {
-    if (alpha == SLUSH_ALPHA_NUCLEOTIDE) {
-        uint8_t na = a == 'U' ? 'T' : a, nb = b == 'U' ? 'T' : b;
-        return na == nb;
-    }
+    if (alpha == SLUSH_ALPHA_NUCLEOTIDE) return slush_nt_norm(a) == slush_nt_norm(b);
     return a == b;
 }
 
@@ -381,23 +371,20 @@ static void init_pair_mat(void) {
 }
 
 static __thread uint16_t *enc_q_buf, *enc_t_buf;
-static __thread size_t enc_cap;
+static __thread size_t enc_q_cap, enc_t_cap;
 
 static void encode_pair(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                         SlushAlphabet alpha, const uint16_t **qe_out, const uint16_t **te_out) {
     size_t need = n > m ? n : m;
-    if (need > enc_cap) {
-        enc_q_buf = xrealloc(enc_q_buf, need * sizeof(uint16_t));
-        enc_t_buf = xrealloc(enc_t_buf, need * sizeof(uint16_t));
-        enc_cap = need;
-    }
+    enc_q_buf = slush_ensure_cap((void **)&enc_q_buf, &enc_q_cap, need, sizeof(uint16_t));
+    enc_t_buf = slush_ensure_cap((void **)&enc_t_buf, &enc_t_cap, need, sizeof(uint16_t));
     if (alpha == SLUSH_ALPHA_PROTEIN) {
         pthread_once(&pair_once, init_pair_mat);
         for (size_t i = 0; i < n; i++) enc_q_buf[i] = (uint16_t)pair_code(q[i]);
         for (size_t i = 0; i < m; i++) enc_t_buf[i] = (uint16_t)pair_code(t[i]);
     } else {
-        for (size_t i = 0; i < n; i++) enc_q_buf[i] = q[i] == 'U' ? 'T' : q[i];
-        for (size_t i = 0; i < m; i++) enc_t_buf[i] = t[i] == 'U' ? 'T' : t[i];
+        for (size_t i = 0; i < n; i++) enc_q_buf[i] = slush_nt_norm(q[i]);
+        for (size_t i = 0; i < m; i++) enc_t_buf[i] = slush_nt_norm(t[i]);
     }
     *qe_out = enc_q_buf;
     *te_out = enc_t_buf;
@@ -406,15 +393,11 @@ static void encode_pair(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
 /* Reusable per-thread DP scratch. */
 static __thread int32_t *score_buf;
 static __thread uint8_t *dir_buf;
-static __thread size_t buf_cap;
+static __thread size_t score_cap, dir_cap;
 
 static void ensure_dp_buffers(size_t cells) {
-    if (cells <= buf_cap) return;
-    free(score_buf);
-    free(dir_buf);
-    score_buf = xmalloc(cells * sizeof(int32_t));
-    dir_buf = xmalloc(cells);
-    buf_cap = cells;
+    score_buf = slush_ensure_cap((void **)&score_buf, &score_cap, cells, sizeof(int32_t));
+    dir_buf = slush_ensure_cap((void **)&dir_buf, &dir_cap, cells, sizeof(uint8_t));
 }
 
 void slush_align_thread_cleanup(void) {
@@ -434,8 +417,10 @@ void slush_align_thread_cleanup(void) {
     tls_te = NULL;
     tls_rq = NULL;
     tls_rt = NULL;
-    buf_cap = 0;
-    enc_cap = 0;
+    score_cap = 0;
+    dir_cap = 0;
+    enc_q_cap = 0;
+    enc_t_cap = 0;
     tls_qe_cap = 0;
     tls_te_cap = 0;
     tls_rq_cap = 0;

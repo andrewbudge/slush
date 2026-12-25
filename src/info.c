@@ -25,7 +25,7 @@ int slush_cmd_info(const SlushConfig *cfg) {
     printf("refs:\t%llu\n", (unsigned long long)idx.n_hits);
     printf("file_size:\t%lld\n", (long long)st.st_size);
     printf("kmer:\t%d\n", sk->k);
-    printf("alphabet:\t%s\n", sk->alphabet == SLUSH_ALPHA_PROTEIN ? "protein" : "nucleotide");
+    printf("alphabet:\t%s\n", slush_alphabet_name(sk->alphabet));
     printf("canonical:\t%s\n", sk->canonical ? "true" : "false");
     printf("bins:\t%d (%zu bytes/ref)\n", sk->bins, sketch_bytes);
     printf("bands:\t%zux4\n", slush_tier_bands(sk));
