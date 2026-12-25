@@ -1166,6 +1166,36 @@ static char db_classify(double pi, double tc, double cov, double aln_len,
     return 0;
 }
 
+/* Classify an alignment and, on a pass, append it to passing[].
+ * Returns the status (0 = rejected). pi/cov are reported via the
+ * out-params when non-NULL (the tight-slice borderline screen needs
+ * them even on rejection). Shared by the gg2, extz and scalar
+ * confirm paths, which differ only in gate and alignment source. */
+static char db_try_accept(DbHit *passing, size_t *n_pass, uint32_t rid,
+                          const SlushAlignment *aln, size_t rlen, size_t qlen,
+                          double gate, double *pi_out, double *cov_out) {
+    double pi = slush_aln_pident(aln);
+    double tc = slush_aln_tcov(aln, rlen);
+    double cov = db_containment(aln, qlen, rlen);
+    if (pi_out) *pi_out = pi;
+    if (cov_out) *cov_out = cov;
+    char status = db_classify(pi, tc, cov, (double)aln->aln_len, gate);
+    if (status == 0) return 0;
+    passing[*n_pass].status = status;
+    passing[*n_pass].rid = rid;
+    passing[*n_pass].aln = *aln;
+    passing[*n_pass].rlen = rlen;
+    passing[*n_pass].cov = cov;
+    passing[*n_pass].rank = db_rank_score(aln, qlen, rlen);
+    (*n_pass)++;
+    return status;
+}
+
+/* Band width for a slice pair: length difference plus drift slack. */
+static int db_band_for(size_t a, size_t b) {
+    return (int)(a > b ? a - b : b - a) + 128;
+}
+
 /* Forward-strand remap: slice-local 1-based coords -> full coords. */
 static void db_remap_fwd(SlushAlignment *a, size_t qs, size_t ts) {
     a->qstart += qs; a->qend += qs;
@@ -1244,6 +1274,14 @@ typedef struct {
     uint64_t cand_sum, hit_sum;
 } DbWorker;
 
+/* Reverse-complement norm[start..start+len) into the worker's rcbuf. */
+static uint8_t *db_rc_slice(DbWorker *w, const uint8_t *norm, size_t start,
+                            size_t len) {
+    w->rcbuf = slush_ensure_cap((void **)&w->rcbuf, &w->rc_cap, len, 1);
+    slush_revcomp(norm + start, len, w->rcbuf);
+    return w->rcbuf;
+}
+
 static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                              const uint8_t *norm, size_t qlen) {
     const Db *db = w->batch->db;
@@ -1309,8 +1347,10 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
         const int64_t dk_max = db->p.alphabet == SLUSH_ALPHA_NUCLEOTIDE ? 32 : 16;
         int32_t *dp = xmalloc(nhits_q * sizeof(int32_t));
         int32_t *prev = xmalloc(nhits_q * sizeof(int32_t));
+        /* Sorted once: the passes only read hits (dp/prev carry state),
+         * so the order is identical for every pass. */
+        qsort(w->hits, nhits_q, sizeof(Hit), cmp_hit);
         for (int pass = 0; pass < npasses; pass++) {
-            qsort(w->hits, nhits_q, sizeof(Hit), cmp_hit);
             size_t run_start = 0;
             for (size_t i = 0; i < nhits_q; i++) {
                 if (i > run_start && w->hits[i].rid != w->hits[run_start].rid) {
@@ -1444,8 +1484,7 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
             if (qe0 > qs0 && te0 > ts0) {
                 size_t qlen_s = qe0 - qs0;
                 if (w->groups[g].anti) {
-                    w->rcbuf = slush_ensure_cap((void **)&w->rcbuf, &w->rc_cap, qlen_s, 1);
-                    slush_revcomp(norm + qs0, qlen_s, w->rcbuf);
+                    db_rc_slice(w, norm, qs0, qlen_s);
                     size_t tlen_s = te0 - ts0;
                     /* Banded anti-diagonal alignment: in rc-query vs
                      * forward-ref coordinates the path is a main
@@ -1464,7 +1503,7 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                         size_t ql = qlen_s, tl = tlen_s;
                         if (aq_rc > at_off) { trim_q = aq_rc - at_off; qq += trim_q; ql -= trim_q; }
                         else if (at_off > aq_rc) { trim_t = at_off - aq_rc; tt += trim_t; tl -= trim_t; }
-                        int band = (int)(ql > tl ? ql - tl : tl - ql) + 128;
+                        int band = db_band_for(ql, tl);
                         if (ql > 0 && tl > 0 &&
                             slush_align_gg2_band(qq, ql, tt, tl, db->p.alphabet, band, &aln) == 1) {
                             aln.qstart += trim_q; aln.qend += trim_q;
@@ -1479,17 +1518,14 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                     }
                 } else if (slush_align_gg2_band(norm + qs0, qlen_s, rseq + ts0, te0 - ts0,
                                               db->p.alphabet,
-                                              (int)(qlen_s > (te0 - ts0) ? qlen_s - (te0 - ts0)
-                                                                          : (te0 - ts0) - qlen_s) + 128,
+                                              db_band_for(qlen_s, te0 - ts0),
                                               &aln) == 1) {
                     db_remap_fwd(&aln, qs0, ts0);
                     have = 1;
                 }
             }
             if (have) {
-                double pi = slush_aln_pident(&aln);
-                double tc = slush_aln_tcov(&aln, rlen);
-                double cov = db_containment(&aln, qlen, rlen);
+                double pi, cov;
                 /* Two-tier acceptance: the tight-slice global alignment
                  * can overextend into slice flanks (forced end gaps
                  * depress pident and inflate coverage), so it may only
@@ -1497,19 +1533,11 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                  * go through the anchor-extension confirm below, which
                  * ends at the true alignment boundary. */
                 double tight_gate = min_pident > 80.0 ? min_pident : 80.0;
-                char status = db_classify(pi, tc, cov, (double)aln.aln_len, tight_gate);
-                if (status != 0) {
-                    /* Tight-slice underestimate: a passing containment
-                     * here is a true pass (slice coverage <= full). */
-                    passing[n_pass].status = status;
-                    passing[n_pass].rid = rid;
-                    passing[n_pass].aln = aln;
-                    passing[n_pass].rlen = rlen;
-                    passing[n_pass].cov = cov;
-                    passing[n_pass].rank = db_rank_score(&aln, qlen, rlen);
-                    n_pass++;
+                /* Tight-slice underestimate: a passing containment
+                 * here is a true pass (slice coverage <= full). */
+                if (db_try_accept(passing, &n_pass, rid, &aln, rlen, qlen,
+                                  tight_gate, &pi, &cov) != 0)
                     continue;
-                }
                 /* Borderline screen: high identity but slice coverage
                  * may underestimate (seed insets, indel-segmented
                  * diagonals) — confirm with the margin LOCAL path
@@ -1537,8 +1565,7 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
             size_t at = w->groups[g].a_t - ts;
             if (w->groups[g].anti) {
                 size_t L = qe - qs;
-                w->rcbuf = slush_ensure_cap((void **)&w->rcbuf, &w->rc_cap, L, 1);
-                slush_revcomp(norm + qs, L, w->rcbuf);
+                db_rc_slice(w, norm, qs, L);
                 size_t aq_rc = L - aq - (size_t)db->p.k;
                 if (slush_align_anchor_extend(w->rcbuf, L, rseq + ts, te - ts,
                                               db->p.alphabet, aq_rc, at,
@@ -1564,24 +1591,11 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                     have_ext = 0;
             }
             if (have_ext) {
-                double pi = slush_aln_pident(&xaln);
-                double tc = slush_aln_tcov(&xaln, rlen);
-                double cov = db_containment(&xaln, qlen, rlen);
-                char status = db_classify(pi, tc, cov, (double)xaln.aln_len, min_pident);
-                if (status != 0) {
-                    passing[n_pass].status = status;
-                    passing[n_pass].rid = rid;
-                    passing[n_pass].aln = xaln;
-                    passing[n_pass].rlen = rlen;
-                    passing[n_pass].cov = cov;
-                    passing[n_pass].rank = db_rank_score(&xaln, qlen, rlen);
-                    n_pass++;
-                    continue;
-                }
-                /* Extz produced an alignment but it does not pass:
-                 * the verdict is trusted (the scalar LOCAL confirm
-                 * measured zero rescues over ~4,300 borderline
+                /* Extz verdict trusted either way (the scalar LOCAL
+                 * confirm measured zero rescues over ~4,300 borderline
                  * candidates across the regression datasets). */
+                (void)db_try_accept(passing, &n_pass, rid, &xaln, rlen, qlen,
+                                    min_pident, NULL, NULL);
                 continue;
             }
         }
@@ -1590,18 +1604,9 @@ static void db_process_query(DbWorker *w, FILE *out, const char *qid,
                         db->p.alphabet, SLUSH_ALIGN_LOCAL, &aln) != 1)
             continue;
         db_remap_fwd(&aln, qs, ts);
-        double pi = slush_aln_pident(&aln);
-        double tc = slush_aln_tcov(&aln, rlen);
-        double cov = db_containment(&aln, qlen, rlen);
-        char status = db_classify(pi, tc, cov, (double)aln.aln_len, min_pident);
-        if (status == 0) continue;
-        passing[n_pass].status = status;
-        passing[n_pass].rid = rid;
-        passing[n_pass].aln = aln;
-        passing[n_pass].rlen = rlen;
-        passing[n_pass].cov = cov;
-        passing[n_pass].rank = db_rank_score(&aln, qlen, rlen);
-        n_pass++;
+        if (db_try_accept(passing, &n_pass, rid, &aln, rlen, qlen,
+                          min_pident, NULL, NULL) == 0)
+            continue;
     }
     XFREE(started);
     w->cand_sum += n_started;

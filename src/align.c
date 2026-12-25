@@ -109,17 +109,31 @@ static const int8_t NT_MAT5[25] = {
     2,-3,-3,-3,0,  -3,2,-3,-3,0,  -3,-3,2,-3,0,  -3,-3,-3,2,0,  0,0,0,0,0
 };
 
-/* AVX2 kernel availability (gg2 + extz2): resolved once (runtime
- * CPUID via __builtin_cpu_supports), never via compile-time -march,
- * so release binaries stay portable. SLUSH_NO_AVX2=1 forces the
- * SSE2 kernels (golden A/B checks and non-AVX2 hosts). */
-static int avx2_ok = 0;
+typedef int (*gg2_fn_t)(void *, int, const uint8_t *, int, const uint8_t *,
+                        int8_t, const int8_t *, int8_t, int8_t, int,
+                        int *, int *, uint32_t **);
+typedef void (*extz2_fn_t)(void *, int, const uint8_t *, int, const uint8_t *,
+                           int8_t, const int8_t *, int8_t, int8_t, int, int,
+                           int, int, ksw_extz_t *);
+
+/* Resolved kernel dispatch (gg2 + extz2): defaults to the SSE2 kernels
+ * (stubs on non-SSE2 builds), upgraded to AVX2 once by init_avx2_caps
+ * (runtime CPUID via __builtin_cpu_supports), never via compile-time
+ * -march, so release binaries stay portable. SLUSH_NO_AVX2=1 forces
+ * the SSE2 kernels (golden A/B checks and non-AVX2 hosts). Callers run
+ * pthread_once(&avx2_once, ...) once at entry before using these. */
+static gg2_fn_t gg2_kernel = ksw_gg2_sse;
+static extz2_fn_t extz2_kernel = ksw_extz2_sse;
 static pthread_once_t avx2_once = PTHREAD_ONCE_INIT;
 static void init_avx2_caps(void) {
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
-    avx2_ok = __builtin_cpu_supports("avx2") && getenv("SLUSH_NO_AVX2") == NULL;
+    if (__builtin_cpu_supports("avx2") && getenv("SLUSH_NO_AVX2") == NULL) {
+        gg2_kernel = ksw_gg2_avx2;
+        extz2_kernel = ksw_extz2_avx2;
+    }
 #endif
+    (void)extz2_kernel; /* read only under __SSE2__ (extz_run) */
 }
 
 /* Scoring matrix for an alphabet: protein uses the lazily built
@@ -183,11 +197,8 @@ static int align_gg2_ksw2(const uint8_t *q, size_t n, const uint8_t *t, size_t m
     int m_cig = 0, n_cig = 0;
     uint32_t *cig = NULL;
     pthread_once(&avx2_once, init_avx2_caps);
-    int score = avx2_ok
-        ? ksw_gg2_avx2(NULL, (int)n, qe, (int)m, te, nsym, mat,
-                       0, 5, band, &m_cig, &n_cig, &cig)
-        : ksw_gg2_sse(NULL, (int)n, qe, (int)m, te, nsym, mat,
-                      0, 5, band, &m_cig, &n_cig, &cig);
+    int score = gg2_kernel(NULL, (int)n, qe, (int)m, te, nsym, mat,
+                           0, 5, band, &m_cig, &n_cig, &cig);
     if (cig == NULL) return 0;
     size_t qpos = 0, tpos = 0, matches = 0, aln_len = 0;
     for (int i = 0; i < n_cig; i++) {
@@ -248,6 +259,30 @@ static void extz_decode(const uint8_t *qe, size_t q0, const uint8_t *te, size_t 
 }
 
 #ifdef __SSE2__
+/* One extz2 extension over already-encoded slices (right extension
+ * slices start just after the anchor; left extension passes reversed
+ * prefixes): widen the band by the length difference so the end point
+ * stays reachable, decode on success, and report consumed lengths.
+ * Z-drop disabled: confirm extensions must cross diverged segments
+ * inside the chain span (the case scalar LOCAL rescued);
+ * EXTZ_ONLY ends at the max-score endpoint. Returns 1 on a cigar. */
+static int extz_run(const uint8_t *q, size_t qn, const uint8_t *t, size_t tn,
+                    const int8_t *mat, int nsym, int band, int flag,
+                    size_t *matches, size_t *aln_len, int32_t *score,
+                    size_t *qcons, size_t *tcons) {
+    ksw_extz_t ez;
+    memset(&ez, 0, sizeof(ez));
+    int w = band < 0 ? -1 : band + (int)(qn > tn ? qn - tn : tn - qn);
+    *qcons = 0;
+    *tcons = 0;
+    extz2_kernel(NULL, (int)qn, q, (int)tn, t, (int8_t)nsym, mat,
+                 0, 5, w, -1, 0, flag, &ez);
+    if (ez.cigar == NULL) return 0;
+    extz_decode(q, 0, t, 0, &ez, mat, nsym, matches, aln_len, score, qcons, tcons);
+    free(ez.cigar);
+    return 1;
+}
+
 int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size_t m,
                               SlushAlphabet alpha, size_t aq, size_t at, size_t alen,
                               int band, SlushAlignment *out) {
@@ -278,24 +313,11 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
     {
         size_t rq = n - (aq + alen), rt = m - (at + alen);
         if (rq > 0 && rt > 0) {
-            ksw_extz_t ez;
-            memset(&ez, 0, sizeof(ez));
-            int w = band < 0 ? -1 : band + (int)(rq > rt ? rq - rt : rt - rq);
-            /* Z-drop disabled: confirm extensions must cross diverged
-             * segments inside the chain span (the case scalar LOCAL
-             * rescued); EXTZ_ONLY ends at the max-score endpoint. */
-            if (avx2_ok)
-                ksw_extz2_avx2(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
-                               (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
-            else
-                ksw_extz2_sse(NULL, (int)rq, qe + aq + alen, (int)rt, te + at + alen,
-                              (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
-            if (ez.cigar != NULL) {
-                size_t qc = 0, tc = 0;
-                extz_decode(qe, aq + alen, te, at + alen, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
+            size_t qc = 0, tc = 0;
+            if (extz_run(qe + aq + alen, rq, te + at + alen, rt, mat, nsym,
+                         band, flag, &matches, &aln_len, &iscore, &qc, &tc)) {
                 q_end0 = aq + alen + qc;
                 t_end0 = at + alen + tc;
-                free(ez.cigar);
             }
         }
     }
@@ -307,21 +329,11 @@ int slush_align_anchor_extend(const uint8_t *q, size_t n, const uint8_t *t, size
             uint8_t *trev = slush_ensure_cap((void **)&tls_rt, &tls_rt_cap, lt, 1);
             for (size_t i = 0; i < lq; i++) qrev[i] = qe[aq - 1 - i];
             for (size_t i = 0; i < lt; i++) trev[i] = te[at - 1 - i];
-            ksw_extz_t ez;
-            memset(&ez, 0, sizeof(ez));
-            int w = band < 0 ? -1 : band + (int)(lq > lt ? lq - lt : lt - lq);
-            if (avx2_ok)
-                ksw_extz2_avx2(NULL, (int)lq, qrev, (int)lt, trev,
-                               (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
-            else
-                ksw_extz2_sse(NULL, (int)lq, qrev, (int)lt, trev,
-                              (int8_t)nsym, mat, 0, 5, w, -1, 0, flag, &ez);
-            if (ez.cigar != NULL) {
-                size_t qc = 0, tc = 0;
-                extz_decode(qrev, 0, trev, 0, &ez, mat, nsym, &matches, &aln_len, &iscore, &qc, &tc);
+            size_t qc = 0, tc = 0;
+            if (extz_run(qrev, lq, trev, lt, mat, nsym, band, flag,
+                         &matches, &aln_len, &iscore, &qc, &tc)) {
                 q_start0 = aq - qc;
                 t_start0 = at - tc;
-                free(ez.cigar);
             }
         }
     }

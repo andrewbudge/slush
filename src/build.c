@@ -231,6 +231,28 @@ static void write_buckets(FILE *f, const void *p, size_t n, size_t elem,
     XFREE(buckets);
 }
 
+/* Write one sorted postings array as packed entries ([key suffix |
+ * rid] LSB-first) through a 1 MiB buffer. Elements carry the key
+ * (key_bytes wide, little-endian at offset 0) and the ref id at
+ * rid_off (Post32: 4/4, Post64: 8/8). */
+static void write_packed_postings(FILE *f, const void *arr, size_t n,
+                                  size_t elem_bytes, size_t rid_off,
+                                  unsigned key_bytes, unsigned suffix_bits,
+                                  unsigned rid_bits, unsigned entry_size) {
+    PostWriter w = {f, xmalloc(1 << 20), 0};
+    const uint64_t smask = slush_mask64(suffix_bits);
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t *e = (const uint8_t *)arr + i * elem_bytes;
+        uint64_t key = key_bytes == 4 ? slush_rd32(e) : slush_rd64(e);
+        uint32_t rid = slush_rd32(e + rid_off);
+        uint8_t eb[16];
+        pack_posting(eb, key & smask, suffix_bits, rid, rid_bits, entry_size);
+        post_writer_put(&w, eb, entry_size);
+    }
+    post_writer_finish(&w);
+    XFREE(w.buf);
+}
+
 static void write_meta(const SlushConfig *cfg, const SlushIndexParams *params,
                        uint64_t n, uint32_t version) {
     const char *base = strrchr(cfg->output, '/');
@@ -467,32 +489,12 @@ int slush_cmd_index(const SlushConfig *cfg) {
     slush_radix_sort(band, nb, sizeof(Post32), 4);
     slush_radix_sort(exact, n, sizeof(Post64), 8);
     put64(f, (uint64_t)nb * band_entry_size);
-    {
-        PostWriter w = {f, xmalloc(1 << 20), 0};
-        const uint64_t smask = slush_mask64(band_suffix_bits);
-        for (size_t i = 0; i < nb; i++) {
-            uint8_t eb[16];
-            pack_posting(eb, band[i].key & smask, band_suffix_bits,
-                         band[i].rid, rid_bits, band_entry_size);
-            post_writer_put(&w, eb, band_entry_size);
-        }
-        post_writer_finish(&w);
-        XFREE(w.buf);
-    }
+    write_packed_postings(f, band, nb, sizeof(Post32), sizeof(uint32_t), 4,
+                          band_suffix_bits, rid_bits, band_entry_size);
     write_buckets(f, band, nb, sizeof(Post32), params.bucket_bits, 32);
     XFREE(band);
-    {
-        PostWriter w = {f, xmalloc(1 << 20), 0};
-        const uint64_t smask = slush_mask64(exact_suffix_bits);
-        for (size_t i = 0; i < n; i++) {
-            uint8_t eb[16];
-            pack_posting(eb, exact[i].key & smask, exact_suffix_bits,
-                         exact[i].rid, rid_bits, exact_entry_size);
-            post_writer_put(&w, eb, exact_entry_size);
-        }
-        post_writer_finish(&w);
-        XFREE(w.buf);
-    }
+    write_packed_postings(f, exact, n, sizeof(Post64), sizeof(uint64_t), 8,
+                          exact_suffix_bits, rid_bits, exact_entry_size);
     write_buckets(f, exact, n, sizeof(Post64), params.bucket_bits, 64);
     XFREE(exact);
 
