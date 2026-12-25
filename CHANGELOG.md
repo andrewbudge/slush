@@ -18,6 +18,26 @@ All notable changes to slush are documented here. Format versions are
 Both formats are accuracy-neutral: rebuild indexes/databases with
 `index`/`createdb`; golden TSV outputs are unchanged.
 
+- Removed the dead `--frag-occ-gate` option (parsed and validated but
+  never used by any search path). `search` also no longer accepts
+  `--sketch-score`/`--min-len`, which were no-ops there (`compare`
+  retains both); passing them to `search` is now an error.
+
+### Added
+
+- Short flag forms are documented in `--help` output for every option
+  (e.g. `-t` for `--threads`); `-V` aliases `--version`.
+
+### Fixed
+
+- `-t` on `index`/`createdb` segfaulted (missing required-argument
+  marker in the short-option string, leaving the value NULL).
+- Log/status `[INFO]` timestamps now show the wall-clock time at
+  emission instead of the program start time on every line.
+- Explicit `--alphabet` now overrides `--profile` in both directions
+  (previously `--alphabet protein` under `--profile nucleotide` was
+  silently ignored).
+
 ## [0.2.0] - 2026-12-19
 
 ### Breaking changes

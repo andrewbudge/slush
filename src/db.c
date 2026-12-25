@@ -93,7 +93,8 @@ static void resolve_db_params(const SlushConfig *cfg, DbParams *p) {
     }
     if (cfg->kmer >= 0) p->k = cfg->kmer;
     if (cfg->window >= 0) p->w = cfg->window;
-    if (cfg->alphabet == SLUSH_ALPHA_NUCLEOTIDE) p->alphabet = SLUSH_ALPHA_NUCLEOTIDE;
+    if (cfg->alphabet != SLUSH_ALPHA_UNSET) p->alphabet = cfg->alphabet;
+    if (p->alphabet == SLUSH_ALPHA_PROTEIN) p->canonical = 0; /* see build.c */
     if (cfg->canonical) p->canonical = 1;
     if (p->k < 2 || p->k > 31 || p->w < 1) slush_die("invalid seed parameters");
 }

@@ -296,7 +296,7 @@ static void free_hits(Hit *hits, size_t n) {
 }
 
 int slush_cmd_index(const SlushConfig *cfg) {
-    if (cfg->input == NULL || cfg->output == NULL) slush_die("index requires -i and -x");
+    if (cfg->input == NULL || cfg->output == NULL) slush_die("index requires INPUT.fasta and OUTPUT.slsh");
     SlushIndexParams params;
     if (strcmp(cfg->profile, "nucleotide") == 0) {
         params.sketch.k = 8;
@@ -312,7 +312,12 @@ int slush_cmd_index(const SlushConfig *cfg) {
     int canonical = params.sketch.canonical;
     if (cfg->kmer >= 0) params.sketch.k = cfg->kmer;
     if (cfg->bins >= 0) params.sketch.bins = cfg->bins;
-    if (cfg->alphabet == SLUSH_ALPHA_NUCLEOTIDE) alpha = SLUSH_ALPHA_NUCLEOTIDE;
+    if (cfg->alphabet != SLUSH_ALPHA_UNSET) alpha = cfg->alphabet;
+    /* Canonical follows the resolved alphabet: an explicit protein
+     * alphabet under the nucleotide profile drops the profile's
+     * canonical default (only an explicit -C re-enables it, which
+     * slush_sp_new then rejects for protein). */
+    if (alpha == SLUSH_ALPHA_PROTEIN) canonical = 0;
     if (cfg->canonical) canonical = 1;
     if (cfg->bucket_bits >= 0) params.bucket_bits = (unsigned)cfg->bucket_bits;
     if (slush_sp_new(&params.sketch, params.sketch.k, params.sketch.bins, alpha, canonical) != 0)

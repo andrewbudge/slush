@@ -23,7 +23,8 @@ typedef enum {
 
 typedef enum {
     SLUSH_ALPHA_PROTEIN = 0,
-    SLUSH_ALPHA_NUCLEOTIDE
+    SLUSH_ALPHA_NUCLEOTIDE,
+    SLUSH_ALPHA_UNSET /* CLI default: fall back to the profile alphabet */
 } SlushAlphabet;
 
 typedef struct {
@@ -44,7 +45,6 @@ typedef struct {
     unsigned sketch_score;
     int topk;
     double min_pident;   /* <0 = unset (alphabet default in db search) */
-    double frag_occ_gate;
     int perf_stats;
     int threads;         /* 0 = unset: SLUSH_THREADS env, else min(cpus, 8) */
     int window;          /* createdb: minimizer window W (-1 = profile default) */

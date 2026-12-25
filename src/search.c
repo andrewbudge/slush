@@ -289,8 +289,6 @@ static void *compare_worker_main(void *arg) {
 
 int slush_cmd_compare(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->index == NULL) slush_die("compare requires QUERIES and INDEX");
-    if (cfg->frag_occ_gate < 0.0 || cfg->frag_occ_gate > 1.0)
-        slush_die("--frag-occ-gate must be between 0 and 1");
 
     SlushIndex idx;
     char err[256];
