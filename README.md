@@ -2,8 +2,9 @@
 
 **This tool is under active development and subject to change. Features may be missing and errors may be present. Please report issues to help improve the tool.**
 
-Fast alignment-free protein search over binned MinHash sketches and
-bucket-indexed LSH postings, written in C.
+Fast protein and nucleotide sequence search over binned MinHash sketches
+and bucket-indexed LSH postings, with sketch-only compare and
+alignment-based search, written in C.
 
 ## Usage
 
