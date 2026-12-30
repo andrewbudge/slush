@@ -80,6 +80,111 @@ static int cmp_scored(const void *a, const void *b) {
     return x->rid < y->rid ? -1 : (x->rid > y->rid ? 1 : 0);
 }
 
+/* Long queries are split into overlapping windows before sketching so flanks
+ * and other genes do not dilute the whole-query sketch. All aggregation stays
+ * sketch-only: window hits are merged by reference id using the best sketch
+ * distance and the number of windows that supported the hit (sketch-level
+ * containment/support). */
+#define COMPARE_WINDOW_LEN 2000u
+#define COMPARE_WINDOW_STEP 1000u
+#define AGG_INIT_SLOTS 1024u
+
+typedef struct {
+    uint32_t rid;
+    uint32_t best_d;
+    uint32_t support; /* qualifying windows */
+} AggHit;
+
+typedef struct {
+    AggHit *hits;
+    size_t nhits, hits_cap;
+    size_t *slots;
+    uint32_t *stamps;
+    size_t cap; /* power of two */
+    uint32_t gen;
+} AggState;
+
+static size_t agg_slot(uint32_t rid, size_t mask) {
+    return ((size_t)rid * 2654435761u) & mask;
+}
+
+static void agg_init(AggState *a) {
+    memset(a, 0, sizeof(*a));
+    a->cap = AGG_INIT_SLOTS;
+    a->slots = xmalloc(a->cap * sizeof(*a->slots));
+    a->stamps = xcalloc(a->cap, sizeof(*a->stamps));
+}
+
+static void agg_free(AggState *a) {
+    XFREE(a->hits);
+    XFREE(a->slots);
+    XFREE(a->stamps);
+    a->nhits = a->hits_cap = 0;
+    a->cap = 0;
+    a->gen = 0;
+}
+
+static void agg_begin(AggState *a) {
+    a->nhits = 0;
+    if (++a->gen == 0) { /* wrap: clear stamps rather than losing entries */
+        memset(a->stamps, 0, a->cap * sizeof(*a->stamps));
+        a->gen = 1;
+    }
+}
+
+static void agg_rehash(AggState *a, size_t newcap) {
+    size_t *slots = xmalloc(newcap * sizeof(*slots));
+    uint32_t *stamps = xcalloc(newcap, sizeof(*stamps));
+    size_t mask = newcap - 1;
+    for (size_t i = 0; i < a->nhits; i++) {
+        size_t slot = agg_slot(a->hits[i].rid, mask);
+        while (stamps[slot]) slot = (slot + 1) & mask;
+        stamps[slot] = 1;
+        slots[slot] = i;
+    }
+    XFREE(a->slots);
+    XFREE(a->stamps);
+    a->slots = slots;
+    a->stamps = stamps;
+    a->cap = newcap;
+    a->gen = 1;
+}
+
+static AggHit *agg_get(AggState *a, uint32_t rid) {
+    for (;;) {
+        size_t mask = a->cap - 1;
+        size_t slot = agg_slot(rid, mask);
+        while (a->stamps[slot] == a->gen) {
+            AggHit *h = &a->hits[a->slots[slot]];
+            if (h->rid == rid) return h;
+            slot = (slot + 1) & mask;
+        }
+        if ((a->nhits + 1) * 2 > a->cap) {
+            agg_rehash(a, a->cap * 2);
+            continue;
+        }
+        if (a->nhits == a->hits_cap) {
+            size_t ncap = a->hits_cap ? a->hits_cap * 2 : 64;
+            a->hits = xrealloc(a->hits, ncap * sizeof(*a->hits));
+            a->hits_cap = ncap;
+        }
+        a->stamps[slot] = a->gen;
+        a->slots[slot] = a->nhits;
+        AggHit *h = &a->hits[a->nhits++];
+        h->rid = rid;
+        h->best_d = UINT32_MAX;
+        h->support = 0;
+        return h;
+    }
+}
+
+static int cmp_agg(const void *a, const void *b) {
+    const AggHit *x = a, *y = b;
+    if (x->best_d != y->best_d) return x->best_d < y->best_d ? -1 : 1;
+    if (x->support != y->support) return x->support > y->support ? -1 : 1;
+    return x->rid < y->rid ? -1 : (x->rid > y->rid ? 1 : 0);
+}
+
 /* Collect distinct candidates from one postings table and score each by
  * sketch bin distance. */
 static size_t collect_scored(const SlushIndex *idx, const SlushPostings *table,
@@ -170,7 +275,7 @@ static void emit(FILE *out, const char *status, const char *qid, const char *bid
 }
 
 static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
-                      const SlushConfig *cfg, Dedup *dedup, FILE *out,
+                      const SlushConfig *cfg, Dedup *dedup, AggState *agg, FILE *out,
                       const char *qid, uint64_t *cand_sum, uint64_t *hit_sum) {
     const SlushSketchParams *sp = &idx->params.sketch;
     int bins = sp->bins;
@@ -205,8 +310,53 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
      * SLUSH_MAX_BANDS; valid bin counts guarantee the fit). */
     uint8_t sk[SLUSH_MAX_BINS];
     uint32_t bkeys[SLUSH_MAX_BANDS];
-    slush_sketch(norm, qlen, sp, sk);
+    size_t topk = cfg->topk > 0 ? (size_t)cfg->topk : 1;
 
+    if (qlen > COMPARE_WINDOW_LEN) {
+        agg_begin(agg);
+        size_t start = 0;
+        for (;;) {
+            if (start + COMPARE_WINDOW_LEN >= qlen)
+                start = qlen - COMPARE_WINDOW_LEN;
+            slush_sketch(norm + start, COMPARE_WINDOW_LEN, sp, sk);
+            size_t nb = slush_band_keys(sk, sp, bkeys);
+            Scored *scored = NULL;
+            uint32_t distinct = 0;
+            size_t n = collect_scored(idx, &idx->bands, sk, bkeys, nb, dedup,
+                                      &scored, &distinct);
+            *cand_sum += distinct;
+            for (size_t j = 0; j < n; j++) {
+                if (slush_sketch_score(scored[j].d, bins) < cfg->sketch_score) continue;
+                AggHit *h = agg_get(agg, scored[j].rid);
+                if (scored[j].d < h->best_d) h->best_d = scored[j].d;
+                h->support++;
+            }
+            XFREE(scored);
+            if (start == qlen - COMPARE_WINDOW_LEN) break;
+            start += COMPARE_WINDOW_STEP;
+        }
+        if (agg->nhits > 0) {
+            qsort(agg->hits, agg->nhits, sizeof(AggHit), cmp_agg);
+            size_t nnear = agg->nhits < topk ? agg->nhits : topk;
+            for (size_t i = 0; i < nnear; i++) {
+                const AggHit *h = &agg->hits[i];
+                char *bid = NULL, *acc = NULL;
+                cold_meta(idx, h->rid, &bid, &acc);
+                uint32_t rlen = 0;
+                slush_index_ref_len(idx, h->rid, &rlen);
+                emit(out, "N", qid, bid, acc, h->best_d,
+                     slush_sketch_score(h->best_d, bins), qlen, rlen);
+                XFREE(bid);
+                XFREE(acc);
+                *hit_sum += 1;
+            }
+            return;
+        }
+        emit(out, "U", qid, NULL, NULL, 0, 0, qlen, 0);
+        return;
+    }
+
+    slush_sketch(norm, qlen, sp, sk);
     size_t nb = slush_band_keys(sk, sp, bkeys);
     Scored *scored = NULL;
     uint32_t distinct = 0;
@@ -214,7 +364,6 @@ static void run_query(const SlushIndex *idx, const uint8_t *norm, size_t qlen,
     qsort(scored, n, sizeof(Scored), cmp_scored);
     *cand_sum += distinct;
 
-    size_t topk = cfg->topk > 0 ? (size_t)cfg->topk : 1;
     size_t nnear = 0;
     for (size_t i = 0; i < n && nnear < topk; i++) {
         if (slush_sketch_score(scored[i].d, bins) < cfg->sketch_score) break;
@@ -252,6 +401,7 @@ typedef struct {
     const SlushIndex *idx;
     const SlushConfig *cfg;
     Dedup dedup;
+    AggState agg;
     FILE *mem;
     char *buf;
     size_t buflen;
@@ -274,15 +424,17 @@ static void *compare_worker_main(void *arg) {
     Worker *w = arg;
     slush_bind_worker(w->worker, w->nworkers);
     dedup_init(&w->dedup);
+    agg_init(&w->agg);
     w->mem = open_memstream(&w->buf, &w->buflen);
     if (w->mem == NULL) slush_die("cannot create per-thread output buffer");
     for (size_t i = w->first; i < w->last; i++) {
         const Query *q = &w->batch[i];
-        run_query(w->idx, q->norm, q->qlen, w->cfg, &w->dedup,
+        run_query(w->idx, q->norm, q->qlen, w->cfg, &w->dedup, &w->agg,
                   w->mem, q->qid, &w->cand_sum, &w->nhits);
     }
     fflush(w->mem);
     dedup_free(&w->dedup);
+    agg_free(&w->agg);
     slush_sketch_thread_cleanup();
     return NULL;
 }

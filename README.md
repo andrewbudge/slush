@@ -18,7 +18,7 @@ slush search   QUERIES.faa DB.slshdb  [OUT.tsv]   [options]
 - `index` builds a sketch index (`.slsh`) from a reference FASTA.
 - `createdb` builds a positional-seed database (`.slshdb`) from a reference FASTA.
 - `info` prints index metadata and parameters.
-- `compare` does a fast sketch-only search against a `.slsh` index (no alignment).
+- `compare` does a fast sketch-only search against a `.slsh` index (no alignment). Queries longer than 2 kb are matched as overlapping 2 kb windows and hits are aggregated per reference.
 - `search` does alignment search against a `.slshdb` database; `.slsh` indexes are compare-only.
 
 `index` and `createdb` auto-detect protein vs nucleotide input; override with `--profile protein|nucleotide`. `--kmer`, `--bins`/`--window`, and `--canonical` override profile defaults.

@@ -28,6 +28,15 @@ run compare-topk "$G/compare-topk.tsv" \
 run compare-nucleotide "$G/compare-nucleotide.tsv" \
     "$SLUSH" compare --header-format pipe tests/fixtures/nt-queries.faa tests/fixtures/nt.slsh
 
+# Long-query windowing / multi-window aggregation (built in temp from text fixture)
+longidx="$tmp/nt-long.slsh"
+"$SLUSH" index --header-format pipe --profile nucleotide --bucket-bits 12 \
+    tests/fixtures/nt-long.faa "$longidx" >/dev/null 2>&1
+run compare-windowed "$G/compare-windowed.tsv" \
+    "$SLUSH" compare --header-format pipe tests/fixtures/nt-long-queries.faa "$longidx"
+run compare-windowed-topk "$G/compare-windowed-topk.tsv" \
+    "$SLUSH" compare --header-format pipe --topk 2 tests/fixtures/nt-long-queries.faa "$longidx"
+
 # search (positional .slshdb)
 run search-basic "$G/search-basic.tsv" \
     "$SLUSH" search --header-format pipe tests/fixtures/queries.faa "$G/smalldb.slshdb"

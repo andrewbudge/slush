@@ -45,7 +45,7 @@ PY
 for mode in sketch align; do
     case $mode in
         sketch) "$BIN" compare -m 50 "$tmp/sub.fq" "$tmp/index.slsh" "$tmp/s.tsv" >/dev/null 2>&1 ;;
-        align)  "$BIN" search -m 50 --topk 5 "$tmp/sub.fq" "$tmp/db.slshdb" "$tmp/s.tsv" >/dev/null 2>&1 ;;
+        align)  "$BIN" search --topk 5 "$tmp/sub.fq" "$tmp/db.slshdb" "$tmp/s.tsv" >/dev/null 2>&1 ;;
     esac
     SLUSH_BIO_PANEL=${SLUSH_BIO_PANEL:-$DATA/panel} \
         python3 "$(dirname "$0")/score_real.py" --hits "$tmp/s.tsv" \

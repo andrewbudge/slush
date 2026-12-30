@@ -29,6 +29,13 @@ Both formats are accuracy-neutral: rebuild indexes/databases with
 
 ### Added
 
+- `compare` auto-windows queries longer than 2 kb into overlapping 2 kb
+  windows (1 kb stride, with a final flush to the query end) and
+  aggregates window hits per reference using best bin distance and
+  qualifying-window support before applying `--topk`. This recovers
+  embedded near-exact matches in long contigs while remaining
+  sketch-only (no alignment); queries up to 2 kb keep the existing
+  whole-query path and output.
 - Short flag forms are documented in `--help` output for every option
   (e.g. `-t` for `--threads`); `-V` aliases `--version`.
 - `index` and `createdb` auto-detect protein vs nucleotide input when

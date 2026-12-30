@@ -106,7 +106,10 @@ static void usage_compare(FILE *out) {
         "  -K, --topk <n>             maximum hits reported per query (default: 1)\n"
         "  -t, --threads <n>          worker threads (default: min(cpus, 8) or\n"
         "                             $SLUSH_THREADS; capped at 64)\n"
-        "  -h, --help                 show this help\n",
+        "  -h, --help                 show this help\n"
+        "\n"
+        "Queries longer than 2 kb are matched as overlapping 2 kb windows and\n"
+        "aggregated per reference (sketch-only, no alignment).\n",
         out);
 }
 
