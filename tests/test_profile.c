@@ -70,7 +70,7 @@ static void test_profile_defaults(void) {
     slush_profile_db_defaults(SLUSH_ALPHA_NUCLEOTIDE, &k, &w, &canonical);
     CHECK(k == 15 && w == 40 && canonical == 1);
     slush_profile_db_defaults(SLUSH_ALPHA_PROTEIN, &k, &w, &canonical);
-    CHECK(k == 5 && w == 8 && canonical == 0);
+    CHECK(k == 6 && w == 16 && canonical == 0);
 }
 
 TEST profile_explicit(void) { test_explicit_profile(); PASS(); }

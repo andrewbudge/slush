@@ -48,6 +48,10 @@ The format bumps are accuracy-neutral: rebuild indexes/databases with
   `bins=256`), improving near-exact recall; use `--bins 256` for the
   previous smaller/faster footprint. Protein `.slsh` defaults are
   unchanged.
+- Default protein `.slshdb` seeds are now `k=6, w=16` (previously
+  `k=5, w=8`), cutting candidate volume/search time and slightly
+  improving precision with unchanged near-exact/Tier-1 recall; use
+  `--kmer 5 --window 8` for the previous sensitivity.
 
 ### Fixed
 

@@ -100,8 +100,12 @@ void slush_profile_db_defaults(SlushAlphabet alphabet, int *k, int *w,
         *w = 40;
         *canonical = 1;
     } else {
-        *k = 5;
-        *w = 8;
+        /* Higher k/w cuts candidate volume and search time substantially
+         * with slightly better mock-community precision; Tier-1 exact/99/97%
+         * AA recall is unchanged. Use --kmer/--window to trade that back
+         * for sensitivity on more divergent proteins. */
+        *k = 6;
+        *w = 16;
         *canonical = 0;
     }
 }

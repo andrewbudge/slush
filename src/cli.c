@@ -69,7 +69,7 @@ static void usage_createdb(FILE *out) {
         "  -H, --header-format <fmt>  FASTA header parsing: token (default),\n"
         "                             or pipe (id|accession)\n"
         "  -m, --min-len <n>          skip sequences shorter than n (default: 50)\n"
-        "  -P, --profile <name>       protein (k=5, w=8) or nucleotide\n"
+        "  -P, --profile <name>       protein (k=6, w=16) or nucleotide\n"
         "                             (k=15, w=40, canonical on); default:\n"
         "                             auto-detected from input\n"
         "  -k, --kmer <n>             seed k-mer length (default: profile-dependent)\n"
