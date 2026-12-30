@@ -22,12 +22,12 @@ deps/ksw2_extz2_avx2.o: CFLAGS += -mavx2
 endif
 KSW2_OBJS = $(KSW2_SRCS:.c=.o)
 
-CORE_SRCS = src/util.c src/cli.c src/config.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c src/db.c
+CORE_SRCS = src/util.c src/cli.c src/config.c src/profile.c src/sketch.c src/index.c src/info.c src/search.c src/align.c src/build.c src/db.c
 DEPS_SRCS = deps/xxhash.c
 CORE_OBJS = $(CORE_SRCS:.c=.o)
 DEPS_OBJS = $(DEPS_SRCS:.c=.o)
 TEST_GOLDEN = tests/test_golden.o
-TEST_BINS = tests/test_smoke tests/test_sketch tests/test_index
+TEST_BINS = tests/test_smoke tests/test_sketch tests/test_index tests/test_profile
 
 .PHONY: all check check-bio check-mem update-golden clean
 all: slush
@@ -51,6 +51,7 @@ check: slush $(TEST_BINS)
 	./tests/test_smoke
 	./tests/test_sketch
 	./tests/test_index
+	./tests/test_profile
 	./tests/ab/index.sh
 	./tests/ab/search.sh
 

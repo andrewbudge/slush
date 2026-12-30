@@ -5,6 +5,7 @@
 #include "build.h"
 
 #include "index.h"
+#include "profile.h"
 #include "sketch.h"
 #include "util.h"
 
@@ -297,30 +298,22 @@ static void free_hits(Hit *hits, size_t n) {
 
 int slush_cmd_index(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->output == NULL) slush_die("index requires INPUT.fasta and OUTPUT.slsh");
+    SlushAlphabet alpha = slush_resolve_profile(cfg->profile, cfg->input);
+    int def_k, def_bins, def_canonical;
+    slush_profile_sketch_defaults(alpha, &def_k, &def_bins, &def_canonical);
     SlushIndexParams params;
-    if (strcmp(cfg->profile, "nucleotide") == 0) {
-        params.sketch.k = 8;
-        params.sketch.bins = 256;
-        params.sketch.alphabet = SLUSH_ALPHA_NUCLEOTIDE;
-        params.sketch.canonical = 1;
-        params.bucket_bits = 20;
-    } else {
-        slush_sp_protein_default(&params.sketch);
-        params.bucket_bits = 24;
-    }
-    SlushAlphabet alpha = params.sketch.alphabet;
-    int canonical = params.sketch.canonical;
-    if (cfg->kmer >= 0) params.sketch.k = cfg->kmer;
-    if (cfg->bins >= 0) params.sketch.bins = cfg->bins;
-    if (cfg->alphabet != SLUSH_ALPHA_UNSET) alpha = cfg->alphabet;
-    /* Canonical follows the resolved alphabet: an explicit protein
-     * alphabet under the nucleotide profile drops the profile's
-     * canonical default (only an explicit -C re-enables it, which
-     * slush_sp_new then rejects for protein). */
-    if (alpha == SLUSH_ALPHA_PROTEIN) canonical = 0;
-    if (cfg->canonical) canonical = 1;
-    if (cfg->bucket_bits >= 0) params.bucket_bits = (unsigned)cfg->bucket_bits;
-    if (slush_sp_new(&params.sketch, params.sketch.k, params.sketch.bins, alpha, canonical) != 0)
+    memset(&params, 0, sizeof(params));
+    params.sketch.k = cfg->kmer >= 0 ? cfg->kmer : def_k;
+    params.sketch.bins = cfg->bins >= 0 ? cfg->bins : def_bins;
+    params.sketch.alphabet = alpha;
+    /* Canonical defaults on for nucleotide; an explicit -C on protein is
+     * rejected by slush_sp_new rather than silently ignored. */
+    params.sketch.canonical = cfg->canonical ? 1 : def_canonical;
+    params.bucket_bits = cfg->bucket_bits >= 0
+        ? (unsigned)cfg->bucket_bits
+        : (alpha == SLUSH_ALPHA_NUCLEOTIDE ? 20u : 24u);
+    if (slush_sp_new(&params.sketch, params.sketch.k, params.sketch.bins, alpha,
+                     params.sketch.canonical) != 0)
         slush_die("invalid sketch parameters");
     if (params.bucket_bits < 1 || params.bucket_bits > 28) slush_die("invalid bucket bits");
     /* Worker/shard resolution: --threads > SLUSH_THREADS > min(cpus, 8)

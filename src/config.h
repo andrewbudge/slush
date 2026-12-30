@@ -24,7 +24,7 @@ typedef enum {
 typedef enum {
     SLUSH_ALPHA_PROTEIN = 0,
     SLUSH_ALPHA_NUCLEOTIDE,
-    SLUSH_ALPHA_UNSET /* CLI default: fall back to the profile alphabet */
+    SLUSH_ALPHA_UNSET /* internal sentinel: detection could not classify */
 } SlushAlphabet;
 
 typedef struct {
@@ -32,9 +32,8 @@ typedef struct {
     const char *input;    /* index: input FASTA; compare/search: query file */
     const char *output;   /* index: output .slsh; compare/search: output TSV (NULL = stdout) */
     const char *index;    /* info/search/compare: the .slsh index */
-    const char *profile;  /* index: amino-acid profile name */
+    const char *profile;  /* index/createdb: NULL = auto-detect, else protein/nucleotide */
     SlushHeaderFormat header_format;
-    SlushAlphabet alphabet;
     unsigned min_len;
     unsigned long limit;
     unsigned shards;   /* index: internal chunks per batch (0 = auto) */
@@ -52,7 +51,7 @@ typedef struct {
 
 void slush_config_defaults(SlushConfig *cfg);
 
-/* "protein" or "nucleotide" (any non-protein value reads as nucleotide). */
+/* "protein" or "nucleotide" for a resolved alphabet. */
 const char *slush_alphabet_name(SlushAlphabet alpha);
 
 #endif /* SLUSH_CONFIG_H */

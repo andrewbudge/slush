@@ -27,6 +27,33 @@ build_golden() {
 build_golden protein-b12     tests/fixtures/small.slsh tests/fixtures/refs.faa --header-format pipe --bucket-bits 12
 build_golden token           "$G/token.slsh"          tests/fixtures/refs.faa --bucket-bits 12
 build_golden nucleotide      tests/fixtures/nt.slsh   tests/fixtures/nt.faa   --header-format pipe --profile nucleotide --bucket-bits 12
+build_golden nucleotide-auto tests/fixtures/nt.slsh   tests/fixtures/nt.faa   --header-format pipe --bucket-bits 12
+
+# Explicit profile overrides auto-detection.
+"$SLUSH" index --header-format pipe --profile protein --bucket-bits 12 \
+    tests/fixtures/nt.faa "$tmp/nt-as-protein.slsh" >/dev/null 2>&1
+if ! "$SLUSH" info "$tmp/nt-as-protein.slsh" 2>/dev/null | grep -q 'alphabet:.*protein'; then
+    echo "index FAILED: --profile protein did not override auto-detection" >&2
+    exit 1
+fi
+if "$SLUSH" index --alphabet nucleotide tests/fixtures/nt.faa "$tmp/x.slsh" >/dev/null 2>&1; then
+    echo "index FAILED: removed --alphabet flag was accepted" >&2
+    exit 1
+fi
+if "$SLUSH" index --profile bogus tests/fixtures/nt.faa "$tmp/x.slsh" >/dev/null 2>&1 ||
+   "$SLUSH" createdb --profile bogus tests/fixtures/nt.faa "$tmp/x.slshdb" >/dev/null 2>&1; then
+    echo "index FAILED: invalid --profile was accepted" >&2
+    exit 1
+fi
+
+# Explicit sketch parameters override profile defaults.
+"$SLUSH" index --header-format pipe --profile nucleotide --bins 256 --kmer 7 \
+    --bucket-bits 12 tests/fixtures/nt.faa "$tmp/nt-override.slsh" >/dev/null 2>&1
+if ! "$SLUSH" info "$tmp/nt-override.slsh" 2>/dev/null | grep -q '^kmer:.*7$' ||
+   ! "$SLUSH" info "$tmp/nt-override.slsh" 2>/dev/null | grep -q '^bins:.*256 '; then
+    echo "index FAILED: explicit --kmer/--bins did not override profile defaults" >&2
+    exit 1
+fi
 
 # Threaded/sharded builds must be byte-identical to the single-threaded
 # goldens: shards are merged in input order into one index.
@@ -47,6 +74,7 @@ check_db() {
     echo "index ok: $golden $*"
 }
 check_db smalldb tests/fixtures/refs.faa
+check_db ntdb tests/fixtures/nt.faa
 check_db ntdb tests/fixtures/nt.faa --profile nucleotide
 check_db smalldb tests/fixtures/refs.faa --threads 1
 check_db smalldb tests/fixtures/refs.faa --threads 8

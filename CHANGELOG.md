@@ -22,11 +22,18 @@ Both formats are accuracy-neutral: rebuild indexes/databases with
   never used by any search path). `search` also no longer accepts
   `--sketch-score`/`--min-len`, which were no-ops there (`compare`
   retains both); passing them to `search` is now an error.
+- Removed `--alphabet`/`-a` from `index` and `createdb`; `--profile
+  protein|nucleotide` is now the single sequence-type selector. Unknown
+  profile names are rejected. `--kmer`, `--bins`/`--window`, and
+  `--canonical` remain explicit overrides.
 
 ### Added
 
 - Short flag forms are documented in `--help` output for every option
   (e.g. `-t` for `--threads`); `-V` aliases `--version`.
+- `index` and `createdb` auto-detect protein vs nucleotide input when
+  `--profile` is omitted; explicit profiles and parameter overrides still
+  win.
 
 ### Fixed
 
@@ -34,9 +41,6 @@ Both formats are accuracy-neutral: rebuild indexes/databases with
   marker in the short-option string, leaving the value NULL).
 - Log/status `[INFO]` timestamps now show the wall-clock time at
   emission instead of the program start time on every line.
-- Explicit `--alphabet` now overrides `--profile` in both directions
-  (previously `--alphabet protein` under `--profile nucleotide` was
-  silently ignored).
 
 ## [0.2.0] - 2026-12-19
 

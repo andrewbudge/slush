@@ -28,6 +28,7 @@
 #include "db.h"
 
 #include "align.h"
+#include "profile.h"
 #include "sketch.h"
 #include "util.h"
 
@@ -75,27 +76,14 @@ typedef struct {
     int code_mode;
 } Db;
 
-static void resolve_db_params(const SlushConfig *cfg, DbParams *p) {
-    if (strcmp(cfg->profile, "nucleotide") == 0) {
-        p->k = 15;
-        /* w40 (density ~0.049/bp) vs the old w10 (~0.18/bp): measured
-         * on the internal datasets, contig recall is unchanged and
-         * 250 bp amplicon recall drops ~1%, while seed volume (the
-         * dominant .slshdb cost at genome scale) drops ~3.7x. */
-        p->w = 40;
-        p->alphabet = SLUSH_ALPHA_NUCLEOTIDE;
-        p->canonical = 1;
-    } else {
-        p->k = 5;
-        p->w = 8;
-        p->alphabet = SLUSH_ALPHA_PROTEIN;
-        p->canonical = 0;
-    }
-    if (cfg->kmer >= 0) p->k = cfg->kmer;
-    if (cfg->window >= 0) p->w = cfg->window;
-    if (cfg->alphabet != SLUSH_ALPHA_UNSET) p->alphabet = cfg->alphabet;
-    if (p->alphabet == SLUSH_ALPHA_PROTEIN) p->canonical = 0; /* see build.c */
-    if (cfg->canonical) p->canonical = 1;
+static void resolve_db_params(const SlushConfig *cfg, DbParams *p, const char *input) {
+    SlushAlphabet alpha = slush_resolve_profile(cfg->profile, input);
+    int def_k, def_w, def_canonical;
+    slush_profile_db_defaults(alpha, &def_k, &def_w, &def_canonical);
+    p->alphabet = alpha;
+    p->k = cfg->kmer >= 0 ? cfg->kmer : def_k;
+    p->w = cfg->window >= 0 ? cfg->window : def_w;
+    p->canonical = cfg->canonical ? 1 : def_canonical;
     if (p->k < 2 || p->k > 31 || p->w < 1) slush_die("invalid seed parameters");
 }
 
@@ -659,7 +647,7 @@ typedef struct {
 int slush_cmd_createdb(const SlushConfig *cfg) {
     if (cfg->input == NULL || cfg->output == NULL) slush_die("createdb requires INPUT and OUTPUT");
     DbParams p;
-    resolve_db_params(cfg, &p);
+    resolve_db_params(cfg, &p, cfg->input);
     SlushSketchParams sp;
     if (slush_sp_new(&sp, p.k, 256, p.alphabet, p.canonical) != 0)
         slush_die("invalid db sketch parameters");

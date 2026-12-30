@@ -46,13 +46,12 @@ static void usage_index(FILE *out) {
         "  -L, --limit <n>            index at most n sequences (default: 0 = all)\n"
         "  -S, --shards <n>           work chunks per batch (default: 0 = 4 per\n"
         "                             thread; 1 forces one worker per batch)\n"
-        "  -P, --profile <name>       protein (default: k=4, bins=256) or\n"
-        "                             nucleotide (k=8, bins=256, canonical on)\n"
+        "  -P, --profile <name>       protein (k=4, bins=256) or nucleotide\n"
+        "                             (k=8, bins=256, canonical on); default:\n"
+        "                             auto-detected from input\n"
         "  -k, --kmer <n>             k-mer length (default: profile-dependent)\n"
         "  -b, --bins <n>             hash bins, a power of two in [32, 4096]\n"
         "                             (default: profile-dependent)\n"
-        "  -a, --alphabet <name>      protein or nucleotide (default: the\n"
-        "                             profile's; an explicit value overrides it)\n"
         "  -C, --canonical            canonical k-mers (default: on for the\n"
         "                             nucleotide profile; nucleotide only)\n"
         "  -B, --bucket-bits <n>      bucket prefix bits, 2^n buckets (default:\n"
@@ -70,13 +69,12 @@ static void usage_createdb(FILE *out) {
         "  -H, --header-format <fmt>  FASTA header parsing: token (default),\n"
         "                             or pipe (id|accession)\n"
         "  -m, --min-len <n>          skip sequences shorter than n (default: 50)\n"
-        "  -P, --profile <name>       protein (default: k=5, w=8) or\n"
-        "                             nucleotide (k=15, w=40, canonical on)\n"
+        "  -P, --profile <name>       protein (k=5, w=8) or nucleotide\n"
+        "                             (k=15, w=40, canonical on); default:\n"
+        "                             auto-detected from input\n"
         "  -k, --kmer <n>             seed k-mer length (default: profile-dependent)\n"
         "  -w, --window <n>           minimizer window in k-mers\n"
         "                             (default: profile-dependent)\n"
-        "  -a, --alphabet <name>      protein or nucleotide (default: the\n"
-        "                             profile's; an explicit value overrides it)\n"
         "  -C, --canonical            canonical k-mers (default: on for the\n"
         "                             nucleotide profile; nucleotide only)\n"
         "  -t, --threads <n>          worker threads (default: min(cpus, 8) or\n"
@@ -175,7 +173,6 @@ static const ko_longopt_t index_opts[] = {
     {"profile", ko_required_argument, 'P'},
     {"kmer", ko_required_argument, 'k'},
     {"bins", ko_required_argument, 'b'},
-    {"alphabet", ko_required_argument, 'a'},
     {"canonical", ko_no_argument, 'C'},
     {"bucket-bits", ko_required_argument, 'B'},
     {"threads", ko_required_argument, 't'},
@@ -210,7 +207,6 @@ static const ko_longopt_t createdb_opts[] = {
     {"profile", ko_required_argument, 'P'},
     {"kmer", ko_required_argument, 'k'},
     {"window", ko_required_argument, 'w'},
-    {"alphabet", ko_required_argument, 'a'},
     {"canonical", ko_no_argument, 'C'},
     {"threads", ko_required_argument, 't'},
     {"help", ko_no_argument, 'h'},
@@ -252,12 +248,12 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
     switch (cfg->cmd) {
         case SLUSH_CMD_INDEX:
             long_opts = index_opts;
-            short_opts = "H:m:L:S:P:k:b:a:CB:t:h";
+            short_opts = "H:m:L:S:P:k:b:CB:t:h";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_CREATEDB:
             long_opts = createdb_opts;
-            short_opts = "H:m:P:k:w:a:Ct:h";
+            short_opts = "H:m:P:k:w:Ct:h";
             n_positionals = 2; /* INPUT OUTPUT */
             break;
         case SLUSH_CMD_SEARCH:
@@ -302,11 +298,6 @@ int slush_cli_parse(int argc, char **argv, SlushConfig *cfg) {
                 break;
             case 'k': cfg->kmer = (int)parse_uint("kmer", s.arg); break;
             case 'b': cfg->bins = (int)parse_uint("bins", s.arg); break;
-            case 'a':
-                if (s.arg != NULL && strcmp(s.arg, "nucleotide") == 0) cfg->alphabet = SLUSH_ALPHA_NUCLEOTIDE;
-                else if (s.arg != NULL && strcmp(s.arg, "protein") == 0) cfg->alphabet = SLUSH_ALPHA_PROTEIN;
-                else slush_die("invalid --alphabet '%s'", s.arg ? s.arg : "");
-                break;
             case 'C': cfg->canonical = 1; break;
             case 'B': cfg->bucket_bits = (int)parse_uint("bucket-bits", s.arg); break;
             case 's': cfg->sketch_score = parse_uint("sketch-score", s.arg); break;
