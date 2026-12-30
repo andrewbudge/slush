@@ -47,7 +47,7 @@ static void usage_index(FILE *out) {
         "  -S, --shards <n>           work chunks per batch (default: 0 = 4 per\n"
         "                             thread; 1 forces one worker per batch)\n"
         "  -P, --profile <name>       protein (k=4, bins=256) or nucleotide\n"
-        "                             (k=8, bins=256, canonical on); default:\n"
+        "                             (k=8, bins=1024, canonical on); default:\n"
         "                             auto-detected from input\n"
         "  -k, --kmer <n>             k-mer length (default: profile-dependent)\n"
         "  -b, --bins <n>             hash bins, a power of two in [32, 4096]\n"

@@ -62,7 +62,7 @@ static void test_autodetect(void) {
 static void test_profile_defaults(void) {
     int k, bins, canonical;
     slush_profile_sketch_defaults(SLUSH_ALPHA_NUCLEOTIDE, &k, &bins, &canonical);
-    CHECK(k == 8 && bins == 256 && canonical == 1);
+    CHECK(k == 8 && bins == 1024 && canonical == 1);
     slush_profile_sketch_defaults(SLUSH_ALPHA_PROTEIN, &k, &bins, &canonical);
     CHECK(k == 4 && bins == 256 && canonical == 0);
 

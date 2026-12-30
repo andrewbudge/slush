@@ -1,18 +1,18 @@
 {
   "N": {
-    "n": 457,
-    "hits": 457,
-    "genome_correct": 451,
-    "locus_correct": 451,
+    "n": 534,
+    "hits": 534,
+    "genome_correct": 528,
+    "locus_correct": 528,
     "pid_sum": 0.0,
     "pid_n": 0,
     "hit_rate": 1.0,
-    "genome_precision": 0.9869,
-    "locus_precision": 0.9869,
+    "genome_precision": 0.9888,
+    "locus_precision": 0.9888,
     "mean_pident": null
   },
   "U": {
-    "n": 179,
+    "n": 102,
     "hits": 0,
     "genome_correct": 0,
     "locus_correct": 0,

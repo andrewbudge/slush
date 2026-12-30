@@ -69,10 +69,10 @@ static void test_nt_index(void) {
     if (slush_index_load(&idx, "tests/fixtures/nt.slsh", err, sizeof(err)) != 0)
         slush_die("nt fixture failed to load: %s", err);
     CHECK(idx.n_hits == 2);
-    CHECK(idx.params.sketch.k == 8 && idx.params.sketch.bins == 256);
+    CHECK(idx.params.sketch.k == 8 && idx.params.sketch.bins == 1024);
     CHECK(idx.params.sketch.alphabet == SLUSH_ALPHA_NUCLEOTIDE);
     CHECK(idx.params.sketch.canonical == 1);
-    CHECK(idx.params.bucket_bits == 12 && idx.stride == 260);
+    CHECK(idx.params.bucket_bits == 12 && idx.stride == 1028);
     slush_index_close(&idx);
 }
 

@@ -81,7 +81,7 @@ void slush_profile_sketch_defaults(SlushAlphabet alphabet, int *k, int *bins,
                                    int *canonical) {
     if (alphabet == SLUSH_ALPHA_NUCLEOTIDE) {
         *k = 8;
-        *bins = 256;
+        *bins = 1024;
         *canonical = 1;
     } else {
         *k = 4;

@@ -15,8 +15,8 @@ All notable changes to slush are documented here. Format versions are
   continuous LSB-first bitstream with no per-entry byte padding
   (entry `i` starts at bit `i * entry_bits`).
 
-Both formats are accuracy-neutral: rebuild indexes/databases with
-`index`/`createdb`; golden TSV outputs are unchanged.
+The format bumps are accuracy-neutral: rebuild indexes/databases with
+`index`/`createdb`.
 
 - Removed the dead `--frag-occ-gate` option (parsed and validated but
   never used by any search path). `search` also no longer accepts
@@ -41,6 +41,13 @@ Both formats are accuracy-neutral: rebuild indexes/databases with
 - `index` and `createdb` auto-detect protein vs nucleotide input when
   `--profile` is omitted; explicit profiles and parameter overrides still
   win.
+
+### Changed
+
+- Default nucleotide `.slsh` sketch is now `k=8, bins=1024` (previously
+  `bins=256`), improving near-exact recall; use `--bins 256` for the
+  previous smaller/faster footprint. Protein `.slsh` defaults are
+  unchanged.
 
 ### Fixed
 

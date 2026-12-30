@@ -1,13 +1,13 @@
 index:	tests/fixtures/nt.slsh
 format:	v18
 refs:	2
-file_size:	33794
+file_size:	36482
 kmer:	8
 alphabet:	nucleotide
 canonical:	true
-bins:	256 (256 bytes/ref)
-bands:	64x4
+bins:	1024 (1024 bytes/ref)
+bands:	256x4
 bucket_bits:	12
 bucket_slots_per_table:	4097
-hot_stride:	260
+hot_stride:	1028
 sequences:	ABSENT (hash + metadata only)

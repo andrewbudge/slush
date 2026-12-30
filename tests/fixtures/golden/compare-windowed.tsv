@@ -1,5 +1,5 @@
 status	query_id	hit_id	hit_accession	bin_distance	sketch_score	query_len	ref_len
-N	qlongA	longA	LA	87	66	7000	1200
-N	qlongBrc	longB	LB	99	61	5400	1200
+N	qlongA	longA	LA	405	60	7000	1200
+N	qlongBrc	longB	LB	401	61	5400	1200
 U	qlongnone			0	0	5000	0
-N	qlongAB	longA	LA	88	66	8000	1200
+N	qlongAB	longB	LB	379	63	8000	1200
